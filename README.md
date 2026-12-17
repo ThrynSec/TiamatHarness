@@ -99,4 +99,3 @@ go build -buildvcs=false -o tiamat ./cmd/tiamat
 
 Open `http://127.0.0.1:8420` in your browser. Configure your API keys via environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or custom endpoints in `~/.tiamat/config.yaml`).
 
----
