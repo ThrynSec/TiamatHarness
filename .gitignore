@@ -29,6 +29,10 @@ go.work.sum
 # env file
 .env
 
+# Frontend dependencies & installer staging archive (keep lockfiles!)
+web/node_modules/
+cmd/tiamat-installer/payload.zip
+
 # Editor/IDE
 # .idea/
 # .vscode/

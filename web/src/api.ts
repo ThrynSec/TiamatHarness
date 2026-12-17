@@ -1,4 +1,4 @@
-import type { BotDiscordStatus, BotSnapshot, Message, ProviderConfig, Session, TeamConfig } from './types';
+import type { AppDefaults, AuthMeResponse, BotDiscordStatus, BotSnapshot, ExecutionMode, Message, ProviderConfig, Session, TeamConfig, User } from './types';
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -14,23 +14,41 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getAuthMe: () => req<AuthMeResponse>('/api/auth/me'),
+  login: (username: string, password: string) =>
+    req<{ authenticated: boolean; user: User }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  logout: () => req<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  listUsers: () => req<{ users: User[] }>('/api/users'),
+  createUser: (body: { username: string; password: string; role: 'user' | 'admin' }) =>
+    req<User>('/api/users', { method: 'POST', body: JSON.stringify(body) }),
+  deleteUser: (id: string) =>
+    req<void>(`/api/users/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   getProviders: () =>
-    req<{ providers: ProviderConfig[]; defaults: { provider: string; model: string; theme: string } }>('/api/providers'),
+    req<{ providers: ProviderConfig[]; defaults: AppDefaults }>('/api/providers'),
   updateProvider: (
     name: string,
     body: { api_key?: string; base_url?: string; clear_key?: boolean; enabled?: boolean }
   ) =>
-    req<{ provider: ProviderConfig; defaults: { provider: string; model: string; theme: string } }>(
+    req<{ provider: ProviderConfig; defaults: AppDefaults }>(
       `/api/providers/${encodeURIComponent(name)}`,
       { method: 'PUT', body: JSON.stringify(body) }
     ),
   detectProviderModels: (name: string) =>
-    req<{ provider: ProviderConfig; defaults: { provider: string; model: string; theme: string } }>(
+    req<{ provider: ProviderConfig; defaults: AppDefaults }>(
       `/api/providers/${encodeURIComponent(name)}/detect`,
       { method: 'POST' }
     ),
-  updateDefaults: (body: { provider?: string; model?: string; theme?: string }) =>
-    req<{ defaults: { provider: string; model: string; theme: string } }>('/api/config/defaults', {
+  updateDefaults: (body: {
+    provider?: string;
+    model?: string;
+    theme?: string;
+    admin_see_all?: boolean;
+    execution_mode?: ExecutionMode;
+  }) =>
+    req<{ defaults: AppDefaults }>('/api/config/defaults', {
       method: 'PUT',
       body: JSON.stringify(body),
     }),
@@ -68,13 +86,46 @@ export const api = {
     }),
   listSessions: (botId?: string) =>
     req<{ sessions: Session[] }>(`/api/sessions${botId ? `?bot_id=${encodeURIComponent(botId)}` : ''}`),
-  createSession: (body: { bot_id?: string; team_id?: string; kind?: string; title?: string }) =>
+  createSession: (body: { bot_id?: string; team_id?: string; kind?: string; title?: string; workspace_dir?: string }) =>
     req<Session>('/api/sessions', { method: 'POST', body: JSON.stringify(body) }),
   getSession: (id: string) =>
     req<{ session: Session; messages: Message[] }>(`/api/sessions/${encodeURIComponent(id)}`),
+  listSessionTraces: (id: string) =>
+    req<{
+      traces: {
+        id: string;
+        session_id: string;
+        parent_trace_id?: string;
+        kind: string;
+        bot_id?: string;
+        model?: string;
+        prompt_tokens: number;
+        completion_tokens: number;
+        cost_usd: number;
+        latency_ms: number;
+        status: string;
+        payload_json?: string;
+        created_at: string;
+      }[];
+    }>(`/api/sessions/${encodeURIComponent(id)}/traces`),
+  updateSessionWorkspace: (id: string, workspaceDir: string) =>
+    req<Session>(`/api/sessions/${encodeURIComponent(id)}/workspace`, {
+      method: 'PATCH',
+      body: JSON.stringify({ workspace_dir: workspaceDir }),
+    }),
+  pickFolder: () => req<{ path: string; canceled: boolean }>('/api/dialog/pick-folder', { method: 'POST' }),
   deleteSession: (id: string) =>
     req<void>(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  sendMessage: (sessionId: string, body: { content: string; provider?: string; model?: string }) =>
+  sendMessage: (
+    sessionId: string,
+    body: {
+      content: string;
+      provider?: string;
+      model?: string;
+      reasoning_effort?: string;
+      execution_mode?: ExecutionMode;
+    }
+  ) =>
     req<{ message: Message }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: 'POST',
       body: JSON.stringify(body),

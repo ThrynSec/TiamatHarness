@@ -27,6 +27,9 @@ export type AvatarState = 'idle' | 'thinking' | 'answering' | 'error';
 export interface BotConfig {
   id: string;
   name: string;
+  owner_id?: string;
+  visibility?: 'private' | 'public' | 'shared' | string;
+  shared_with?: string[];
   provider?: string;
   model?: string;
   avatar: {
@@ -58,6 +61,7 @@ export interface Session {
   team_id?: string;
   external_id?: string;
   title: string;
+  workspace_dir?: string;
   parent_session_id?: string;
   created_at: string;
   updated_at: string;
@@ -116,9 +120,22 @@ export interface TeamHandoff {
   brief: string;
 }
 
+export type ExecutionMode = 'prompt_each' | 'external_only' | 'yolo' | 'team_lead';
+
+export interface AppDefaults {
+  provider: string;
+  model: string;
+  theme: string;
+  admin_see_all?: boolean;
+  execution_mode?: ExecutionMode;
+}
+
 export interface TeamConfig {
   id: string;
   name: string;
+  owner_id?: string;
+  visibility?: 'private' | 'public' | 'shared' | string;
+  shared_with?: string[];
   mode: 'leader' | 'leaderless';
   leader_bot_id?: string;
   member_bot_ids: string[];
@@ -138,4 +155,17 @@ export interface BotDiscordStatus {
   jitter_minutes: number;
   max_unsolicited_per_day: number;
   last_error?: string;
+}
+
+export interface User {
+  id: string;
+  username: string;
+  role: 'superadmin' | 'admin' | 'user';
+  created_at?: string;
+}
+
+export interface AuthMeResponse {
+  authenticated: boolean;
+  has_web_users: boolean;
+  user?: User;
 }

@@ -24,6 +24,9 @@ import (
 type TeamConfig struct {
 	ID           string   `yaml:"id" json:"id"`
 	Name         string   `yaml:"name" json:"name"`
+	OwnerID      string   `yaml:"owner_id,omitempty" json:"owner_id,omitempty"`
+	Visibility   string   `yaml:"visibility,omitempty" json:"visibility,omitempty"` // "private" | "public" | "shared"
+	SharedWith   []string `yaml:"shared_with,omitempty" json:"shared_with,omitempty"`
 	Mode         string   `yaml:"mode" json:"mode"` // "leader" | "leaderless"
 	LeaderBotID  string   `yaml:"leader_bot_id,omitempty" json:"leader_bot_id,omitempty"`
 	MemberBotIDs []string `yaml:"member_bot_ids" json:"member_bot_ids"`
@@ -129,6 +132,9 @@ func (e *Engine) Upsert(cfg TeamConfig) (TeamConfig, error) {
 	}
 	if cfg.MaxTurns <= 0 {
 		cfg.MaxTurns = 12
+	}
+	if cfg.Visibility != "public" && cfg.Visibility != "shared" {
+		cfg.Visibility = "private"
 	}
 
 	e.mu.Lock()
@@ -518,4 +524,52 @@ func (e *Engine) emit(sessionID, eventType string, data any) {
 
 func (e *Engine) emitAvatar(sessionID, botID, state string) {
 	e.emit(sessionID, "avatar_state", map[string]any{"bot_id": botID, "state": state})
+}
+
+// AuthorizeToolCall asks the Team's Leader bot to approve or deny a tool execution
+// (used when ExecutionMode == "team_lead").
+func (e *Engine) AuthorizeToolCall(ctx context.Context, teamID, sessionID, requestingBotID, toolName, argsJSON string) (bool, string, error) {
+	teamCfg, ok := e.Get(teamID)
+	if !ok {
+		return false, "team not found", fmt.Errorf("team %q not found", teamID)
+	}
+	leaderID := teamCfg.LeaderBotID
+	if leaderID == "" && len(teamCfg.MemberBotIDs) > 0 {
+		leaderID = teamCfg.MemberBotIDs[0]
+	}
+	if leaderID == "" {
+		return false, "no team leader configured", fmt.Errorf("no leader for team %q", teamID)
+	}
+
+	e.emit(sessionID, "team_handoff", map[string]any{
+		"from_bot": requestingBotID,
+		"to_bot":   leaderID,
+		"brief":    fmt.Sprintf("Requesting authorization for tool %s", toolName),
+	})
+
+	sys := e.buildBotSystem(leaderID,
+		"You are the Team Leader reviewing a tool execution request from a teammate. "+
+			"Respond ONLY with JSON: {\"approved\": true|false, \"reason\": \"short reason\"}. "+
+			"Approve safe, task-relevant actions and deny destructive or off-scope actions.")
+	prompt := fmt.Sprintf("Teammate %q wants to execute tool %q with arguments:\n%s", requestingBotID, toolName, argsJSON)
+
+	reply, _, err := e.callBotLLM(ctx, sessionID, leaderID, sys, []provider.Message{{Role: "user", Content: prompt}}, nil, false)
+	if err != nil {
+		return false, err.Error(), err
+	}
+
+	var decision struct {
+		Approved bool   `json:"approved"`
+		Reason   string `json:"reason"`
+	}
+	trimmed := strings.TrimSpace(reply)
+	if s := strings.Index(trimmed, "{"); s >= 0 {
+		if end := strings.LastIndex(trimmed, "}"); end > s {
+			_ = json.Unmarshal([]byte(trimmed[s:end+1]), &decision)
+		}
+	} else if strings.Contains(strings.ToUpper(trimmed), "APPROVE") {
+		decision.Approved = true
+		decision.Reason = trimmed
+	}
+	return decision.Approved, decision.Reason, nil
 }

@@ -11,13 +11,14 @@ type Client interface {
 }
 
 type ChatRequest struct {
-	Model          string           `json:"model"`
-	System         string           `json:"system,omitempty"`
-	Messages       []Message        `json:"messages"`
-	Tools          []ToolDefinition `json:"tools,omitempty"`
-	MaxTokens      int              `json:"max_tokens,omitempty"`
-	Temperature    *float64         `json:"temperature,omitempty"`
-	ThinkingBudget int              `json:"thinking_budget,omitempty"`
+	Model           string           `json:"model"`
+	System          string           `json:"system,omitempty"`
+	Messages        []Message        `json:"messages"`
+	Tools           []ToolDefinition `json:"tools,omitempty"`
+	MaxTokens       int              `json:"max_tokens,omitempty"`
+	Temperature     *float64         `json:"temperature,omitempty"`
+	ThinkingBudget  int              `json:"thinking_budget,omitempty"`
+	ReasoningEffort string           `json:"reasoning_effort,omitempty"` // "" | "low" | "medium" | "high"
 }
 
 type Message struct {

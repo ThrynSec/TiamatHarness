@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"net"
@@ -23,21 +25,24 @@ import (
 )
 
 type Options struct {
-	HomeDir      string
-	Host         string
-	Port         int
-	FallbackPort bool // if true, pick an ephemeral port if the configured port is busy
+	HomeDir            string
+	Host               string
+	Port               int
+	FallbackPort       bool // if true, pick an ephemeral port if the configured port is busy
+	EnableDesktopToken bool // if true, generates a per-process passwordless superadmin token for native WebView2
 }
 
 type Runtime struct {
-	Config   *config.Config
-	URL      string
-	httpSrv  *http.Server
-	store    *store.Store
-	bots     *bot.Manager
-	mcp      *mcp.Manager
-	discord  *discord.Manager
-	hbRunner *heartbeat.Runner
+	Config     *config.Config
+	URL        string
+	DesktopURL string
+	Store      *store.Store
+	httpSrv    *http.Server
+	store      *store.Store
+	bots       *bot.Manager
+	mcp        *mcp.Manager
+	discord    *discord.Manager
+	hbRunner   *heartbeat.Runner
 }
 
 // Start initializes all Tiamat Harness subsystems and starts the embedded HTTP/SSE server.
@@ -106,6 +111,14 @@ func Start(opts Options) (*Runtime, error) {
 		log.Printf("warning: embedded web UI unavailable: %v", err)
 	}
 
+	var desktopToken string
+	if opts.EnableDesktopToken {
+		b := make([]byte, 32)
+		_, _ = rand.Read(b)
+		desktopToken = hex.EncodeToString(b)
+	}
+	srv.EnableAuth(desktopToken)
+
 	hbRunner := heartbeat.NewRunner(func(ctx context.Context, botID string, task heartbeat.Task) {
 		log.Printf("[heartbeat] firing bot=%s task=%q", botID, task.Name)
 		if _, err := srv.RunHeadlessTurn(ctx, botID, "heartbeat", "Heartbeat: "+task.Name, task.Prompt); err != nil {
@@ -148,15 +161,23 @@ func Start(opts Options) (*Runtime, error) {
 		}
 	}()
 
+	baseURL := "http://" + ln.Addr().String()
+	desktopURL := baseURL
+	if desktopToken != "" {
+		desktopURL = baseURL + "/?desktop_token=" + desktopToken
+	}
+
 	return &Runtime{
-		Config:   cfg,
-		URL:      "http://" + ln.Addr().String(),
-		httpSrv:  httpSrv,
-		store:    st,
-		bots:     botMgr,
-		mcp:      mcpMgr,
-		discord:  discordMgr,
-		hbRunner: hbRunner,
+		Config:     cfg,
+		URL:        baseURL,
+		DesktopURL: desktopURL,
+		Store:      st,
+		httpSrv:    httpSrv,
+		store:      st,
+		bots:       botMgr,
+		mcp:        mcpMgr,
+		discord:    discordMgr,
+		hbRunner:   hbRunner,
 	}, nil
 }
 

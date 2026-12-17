@@ -170,10 +170,25 @@ func (c *AnthropicClient) StreamChat(ctx context.Context, req ChatRequest) (<-ch
 		Temperature: req.Temperature,
 		Stream:      true,
 	}
-	if req.ThinkingBudget > 0 {
+	thinkingBudget := req.ThinkingBudget
+	if thinkingBudget == 0 {
+		switch strings.ToLower(req.ReasoningEffort) {
+		case "low":
+			thinkingBudget = 1024
+		case "medium":
+			thinkingBudget = 4096
+		case "high":
+			thinkingBudget = 12000
+		}
+	}
+	if thinkingBudget > 0 {
+		if maxTokens <= thinkingBudget {
+			maxTokens = thinkingBudget + 4096
+		}
+		payload.MaxTokens = maxTokens
 		payload.Thinking = &anthropicThinking{
 			Type:         "enabled",
-			BudgetTokens: req.ThinkingBudget,
+			BudgetTokens: thinkingBudget,
 		}
 	}
 

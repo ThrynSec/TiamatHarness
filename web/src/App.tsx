@@ -5,6 +5,9 @@ import remarkGfm from 'remark-gfm';
 import {
   ArrowUp,
   Bot,
+  FolderOpen,
+  GitBranch,
+  LogOut,
   MessageCircle,
   MessageSquare,
   Minus,
@@ -25,10 +28,12 @@ import { api } from './api';
 import type {
   AvatarState,
   BotSnapshot,
+  ExecutionMode,
   LiveToolEvent,
   Message,
   PendingApproval,
   SwarmUpdate,
+  TeamConfig,
   TeamHandoff,
 } from './types';
 import { ProceduralAvatar } from './components/ProceduralAvatar';
@@ -42,6 +47,9 @@ import {
 import { BotStudioDrawer } from './components/BotStudioDrawer';
 import { SettingsModal } from './components/SettingsModal';
 import { DiscordConnectModal } from './components/DiscordConnectModal';
+import { TeamEditorModal } from './components/TeamEditorModal';
+import { AuthGate } from './components/AuthGate';
+import { SwarmMonitorWindow } from './components/SwarmMonitorWindow';
 import {
   ELEMENTAL_FLOORS,
   ElementalFloorBackground,
@@ -62,6 +70,12 @@ declare global {
 
 type SidebarTab = 'bots' | 'teams' | 'sessions';
 
+type LiveSegment =
+  | { kind: 'reasoning'; id: string; text: string }
+  | { kind: 'text'; id: string; text: string }
+  | { kind: 'tool'; tool: LiveToolEvent }
+  | { kind: 'handoff'; id: string; handoff: TeamHandoff };
+
 export default function App() {
   const qc = useQueryClient();
   const [dark, setDark] = useState<boolean>(() => {
@@ -78,6 +92,8 @@ export default function App() {
   const [activeSessionId, setActiveSessionId] = useState<string>('');
   const [studioBot, setStudioBot] = useState<BotSnapshot | null>(null);
   const [discordBot, setDiscordBot] = useState<BotSnapshot | null>(null);
+  const [teamModalOpen, setTeamModalOpen] = useState(false);
+  const [editingTeam, setEditingTeam] = useState<TeamConfig | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [creatingBot, setCreatingBot] = useState(false);
   const [newBotId, setNewBotId] = useState('');
@@ -109,15 +125,23 @@ export default function App() {
   const [input, setInput] = useState('');
   const [selectedProvider, setSelectedProvider] = useState('');
   const [selectedModel, setSelectedModel] = useState('');
+  const [effortLevel, setEffortLevel] = useState<string>(() => {
+    try {
+      return localStorage.getItem('tiamat_effort') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [pendingWorkspaceDir, setPendingWorkspaceDir] = useState('');
+  const [pickingFolder, setPickingFolder] = useState(false);
 
-  // Live SSE streaming state per active session
+  // Live SSE streaming state per active session (ordered chronologically!)
   const [avatarStates, setAvatarStates] = useState<Record<string, AvatarState>>({});
-  const [streamContent, setStreamContent] = useState('');
-  const [streamReasoning, setStreamReasoning] = useState('');
-  const [liveTools, setLiveTools] = useState<LiveToolEvent[]>([]);
+  const [liveSegments, setLiveSegments] = useState<LiveSegment[]>([]);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
   const [swarmUpdates, setSwarmUpdates] = useState<SwarmUpdate[]>([]);
   const [teamHandoffs, setTeamHandoffs] = useState<TeamHandoff[]>([]);
+  const [swarmWindowOpen, setSwarmWindowOpen] = useState(false);
   const [streamError, setStreamError] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
 
@@ -133,35 +157,55 @@ export default function App() {
     }
   }, [dark]);
 
+  const authQuery = useQuery({
+    queryKey: ['auth-me'],
+    queryFn: api.getAuthMe,
+    retry: false,
+  });
+
+  const isAuthenticated = authQuery.data?.authenticated === true;
+  const currentUser = authQuery.data?.user ?? null;
+
   const providersQuery = useQuery({
     queryKey: ['providers'],
     queryFn: api.getProviders,
+    enabled: isAuthenticated,
   });
 
   const botsQuery = useQuery({
     queryKey: ['bots'],
     queryFn: api.listBots,
+    enabled: isAuthenticated,
   });
 
   const sessionsQuery = useQuery({
     queryKey: ['sessions'],
     queryFn: () => api.listSessions(),
+    enabled: isAuthenticated,
   });
 
   const teamsQuery = useQuery({
     queryKey: ['teams'],
     queryFn: api.listTeams,
+    enabled: isAuthenticated,
   });
 
   const activeSessionQuery = useQuery({
     queryKey: ['session', activeSessionId],
     queryFn: () => api.getSession(activeSessionId),
-    enabled: !!activeSessionId,
+    enabled: isAuthenticated && !!activeSessionId,
+  });
+
+  const sessionTracesQuery = useQuery({
+    queryKey: ['session-traces', activeSessionId],
+    queryFn: () => api.listSessionTraces(activeSessionId),
+    enabled: isAuthenticated && !!activeSessionId,
   });
 
   const mcpToolsQuery = useQuery({
     queryKey: ['mcp-tools', selectedBotId],
     queryFn: () => api.listMCPTools(selectedBotId || undefined),
+    enabled: isAuthenticated,
   });
 
   const bots = botsQuery.data?.bots ?? [];
@@ -200,6 +244,18 @@ export default function App() {
     () => bots.find((b) => b.id === (activeSessionQuery.data?.session.bot_id || selectedBotId)),
     [bots, activeSessionQuery.data?.session.bot_id, selectedBotId]
   );
+
+  const activeTeam = useMemo(() => {
+    const tid = activeSessionQuery.data?.session.team_id;
+    if (!tid) return undefined;
+    return teams.find((t) => t.id === tid);
+  }, [teams, activeSessionQuery.data?.session.team_id]);
+
+  const botById = useMemo(() => {
+    const map = new Map<string, BotSnapshot>();
+    for (const b of bots) map.set(b.id, b);
+    return map;
+  }, [bots]);
 
   // Strictly only models from configured providers with auto-detected models
   const modelOptions = useMemo(() => {
@@ -240,9 +296,7 @@ export default function App() {
   // Connect EventSource for active session
   useEffect(() => {
     if (!activeSessionId) return;
-    setStreamContent('');
-    setStreamReasoning('');
-    setLiveTools([]);
+    setLiveSegments([]);
     setPendingApprovals([]);
     setSwarmUpdates([]);
     setTeamHandoffs([]);
@@ -262,25 +316,41 @@ export default function App() {
 
     es.addEventListener('reasoning_delta', (e) => {
       const data = JSON.parse((e as MessageEvent).data) as { text: string };
-      setStreamReasoning((prev) => prev + data.text);
+      setLiveSegments((prev) => {
+        const last = prev[prev.length - 1];
+        if (last && last.kind === 'reasoning') {
+          return [...prev.slice(0, -1), { ...last, text: last.text + data.text }];
+        }
+        return [...prev, { kind: 'reasoning', id: `r-${Date.now()}-${prev.length}`, text: data.text }];
+      });
       setIsStreaming(true);
     });
 
     es.addEventListener('content_delta', (e) => {
       const data = JSON.parse((e as MessageEvent).data) as { text: string };
-      setStreamContent((prev) => prev + data.text);
+      setLiveSegments((prev) => {
+        const last = prev[prev.length - 1];
+        if (last && last.kind === 'text') {
+          return [...prev.slice(0, -1), { ...last, text: last.text + data.text }];
+        }
+        return [...prev, { kind: 'text', id: `t-${Date.now()}-${prev.length}`, text: data.text }];
+      });
       setIsStreaming(true);
     });
 
     es.addEventListener('tool_start', (e) => {
       const data = JSON.parse((e as MessageEvent).data) as { call_id: string; name: string; args: string };
-      setLiveTools((prev) => [...prev, { ...data, status: 'running' }]);
+      setLiveSegments((prev) => [...prev, { kind: 'tool', tool: { ...data, status: 'running' } }]);
     });
 
     es.addEventListener('tool_end', (e) => {
       const data = JSON.parse((e as MessageEvent).data) as LiveToolEvent;
-      setLiveTools((prev) =>
-        prev.map((t) => (t.call_id === data.call_id ? { ...t, result: data.result, status: data.status } : t))
+      setLiveSegments((prev) =>
+        prev.map((seg) =>
+          seg.kind === 'tool' && seg.tool.call_id === data.call_id
+            ? { kind: 'tool', tool: { ...seg.tool, result: data.result, status: data.status } }
+            : seg
+        )
       );
     });
 
@@ -291,6 +361,7 @@ export default function App() {
 
     es.addEventListener('swarm_update', (e) => {
       const data = JSON.parse((e as MessageEvent).data) as SwarmUpdate;
+      setSwarmWindowOpen(true);
       setSwarmUpdates((prev) => {
         const idx = prev.findIndex((x) => x.trace_id === data.trace_id);
         if (idx >= 0) {
@@ -305,15 +376,18 @@ export default function App() {
     es.addEventListener('team_handoff', (e) => {
       const data = JSON.parse((e as MessageEvent).data) as TeamHandoff;
       setTeamHandoffs((prev) => [...prev, data]);
+      setLiveSegments((prev) => [
+        ...prev,
+        { kind: 'handoff', id: `h-${Date.now()}-${prev.length}`, handoff: data },
+      ]);
     });
 
     es.addEventListener('message_saved', () => {
       setIsStreaming(false);
-      setStreamContent('');
-      setStreamReasoning('');
-      setLiveTools([]);
+      setLiveSegments([]);
       setPendingApprovals([]);
       qc.invalidateQueries({ queryKey: ['session', activeSessionId] });
+      qc.invalidateQueries({ queryKey: ['session-traces', activeSessionId] });
       qc.invalidateQueries({ queryKey: ['sessions'] });
     });
 
@@ -332,7 +406,7 @@ export default function App() {
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [activeSessionQuery.data?.messages, streamContent, streamReasoning, liveTools, pendingApprovals]);
+  }, [activeSessionQuery.data?.messages, liveSegments, pendingApprovals]);
 
   const handleCreateBot = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -356,9 +430,49 @@ export default function App() {
       bot_id: targetBot || undefined,
       kind: 'bot_chat',
       title: 'New Session',
+      workspace_dir: pendingWorkspaceDir || undefined,
     });
     setActiveSessionId(sess.id);
     await qc.invalidateQueries({ queryKey: ['sessions'] });
+  };
+
+  const activeWorkspaceDir = activeSessionId
+    ? activeSessionQuery.data?.session.workspace_dir || ''
+    : pendingWorkspaceDir;
+
+  const workspaceLabel = useMemo(() => {
+    if (!activeWorkspaceDir) return 'Workspace';
+    const parts = activeWorkspaceDir.replace(/[/\\]+$/, '').split(/[/\\]/);
+    return parts[parts.length - 1] || activeWorkspaceDir;
+  }, [activeWorkspaceDir]);
+
+  const handlePickWorkspace = async () => {
+    if (pickingFolder) return;
+    setPickingFolder(true);
+    try {
+      const res = await api.pickFolder();
+      if (res.canceled || !res.path) return;
+      if (activeSessionId) {
+        await api.updateSessionWorkspace(activeSessionId, res.path);
+        await qc.invalidateQueries({ queryKey: ['session', activeSessionId] });
+      } else {
+        setPendingWorkspaceDir(res.path);
+      }
+    } catch {
+      // ignore if user cancels or platform doesn't support native picker
+    } finally {
+      setPickingFolder(false);
+    }
+  };
+
+  const handleClearWorkspace = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (activeSessionId) {
+      await api.updateSessionWorkspace(activeSessionId, '');
+      await qc.invalidateQueries({ queryKey: ['session', activeSessionId] });
+    } else {
+      setPendingWorkspaceDir('');
+    }
   };
 
   const handleSend = async (e?: React.FormEvent) => {
@@ -376,6 +490,7 @@ export default function App() {
         bot_id: selectedBotId || undefined,
         kind: 'bot_chat',
         title: text.slice(0, 50),
+        workspace_dir: pendingWorkspaceDir || undefined,
       });
       sid = sess.id;
       setActiveSessionId(sid);
@@ -384,12 +499,13 @@ export default function App() {
 
     setInput('');
     setStreamError('');
-    setStreamContent('');
-    setStreamReasoning('');
+    setLiveSegments([]);
     await api.sendMessage(sid, {
       content: text,
       provider: selectedProvider,
       model: selectedModel,
+      reasoning_effort: effortLevel || undefined,
+      execution_mode: defaults.execution_mode || 'external_only',
     });
     await qc.invalidateQueries({ queryKey: ['session', sid] });
   };
@@ -401,6 +517,48 @@ export default function App() {
 
   const messages: Message[] = activeSessionQuery.data?.messages ?? [];
   const activeAvatarState = avatarStates[activeBot?.id || '__default__'] || 'idle';
+
+  // Map persisted tool outputs by tool_call_id so assistant tool calls render inline chronologically
+  const toolResultByCallId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of messages) {
+      if (m.role === 'tool' && m.tool_call_id) {
+        map.set(m.tool_call_id, m.content);
+      }
+    }
+    return map;
+  }, [messages]);
+
+  const persistedSwarmTraces = useMemo(
+    () => (sessionTracesQuery.data?.traces ?? []).filter((t) => t.kind === 'swarm_agent'),
+    [sessionTracesQuery.data?.traces]
+  );
+
+  const activeSwarmCount = useMemo(() => {
+    const ids = new Set<string>();
+    for (const t of persistedSwarmTraces) ids.add(t.id);
+    for (const s of swarmUpdates) ids.add(s.trace_id);
+    return ids.size;
+  }, [persistedSwarmTraces, swarmUpdates]);
+
+  if (authQuery.isLoading) {
+    return (
+      <div className="flex h-full w-full items-center justify-center bg-[var(--bg)] text-[var(--ink-muted)] text-xs">
+        Loading Tiamat Harness…
+      </div>
+    );
+  }
+
+  if (!isAuthenticated) {
+    return (
+      <AuthGate
+        hasWebUsers={Boolean(authQuery.data?.has_web_users)}
+        onLoggedIn={() => {
+          qc.invalidateQueries({ queryKey: ['auth-me'] });
+        }}
+      />
+    );
+  }
 
   return (
     <div className="relative flex h-full w-full flex-col overflow-hidden bg-[var(--bg)] text-[var(--ink)]">
@@ -620,17 +778,9 @@ export default function App() {
                   <button
                     type="button"
                     disabled={bots.length < 2}
-                    onClick={async () => {
-                      if (bots.length < 2) return;
-                      const id = `team-${Date.now().toString(36)}`;
-                      await api.upsertTeam({
-                        id,
-                        name: `Team ${teams.length + 1}`,
-                        mode: 'leader',
-                        leader_bot_id: bots[0].id,
-                        member_bot_ids: bots.slice(0, 3).map((b) => b.id),
-                      });
-                      qc.invalidateQueries({ queryKey: ['teams'] });
+                    onClick={() => {
+                      setEditingTeam(null);
+                      setTeamModalOpen(true);
                     }}
                     className="mb-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-[var(--border)] py-2 text-xs font-medium text-[var(--ink-muted)] hover:border-[var(--ink)] hover:text-[var(--ink)] disabled:opacity-40 transition-colors cursor-pointer"
                   >
@@ -649,17 +799,73 @@ export default function App() {
                           kind: 'team',
                           team_id: t.id,
                           title: t.name,
+                          workspace_dir: pendingWorkspaceDir || undefined,
                         });
                         setActiveSessionId(sess.id);
                         qc.invalidateQueries({ queryKey: ['sessions'] });
                       }}
                       className="group flex items-center gap-2.5 rounded-xl px-2.5 py-2 cursor-pointer hover:bg-[var(--surface-subtle)]/70 transition-colors"
                     >
-                      <Users className="h-4 w-4 shrink-0 text-[var(--ink-muted)]" />
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm font-medium">{t.name}</div>
-                        <div className="truncate font-mono text-[10px] text-[var(--ink-muted)]">
-                          {t.mode} · {t.member_bot_ids.length} bots
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="truncate text-sm font-medium">{t.name}</span>
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                setEditingTeam(t);
+                                setTeamModalOpen(true);
+                              }}
+                              title="Edit team members & leader"
+                              className="opacity-0 group-hover:opacity-100 rounded-lg p-1 text-[var(--ink-muted)] hover:bg-[var(--surface)] hover:text-[var(--ink)] transition-opacity cursor-pointer"
+                            >
+                              <SlidersHorizontal className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async (ev) => {
+                                ev.stopPropagation();
+                                if (window.confirm(`Delete team "${t.name}"?`)) {
+                                  await api.deleteTeam(t.id);
+                                  qc.invalidateQueries({ queryKey: ['teams'] });
+                                }
+                              }}
+                              title="Delete team"
+                              className="opacity-0 group-hover:opacity-100 rounded-lg p-1 text-[var(--ink-muted)] hover:bg-[var(--surface)] hover:text-rose-500 transition-opacity cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center -space-x-1.5">
+                            {t.member_bot_ids.map((mid) => {
+                              const mb = botById.get(mid);
+                              const isLeader = t.mode === 'leader' && t.leader_bot_id === mid;
+                              return (
+                                <div
+                                  key={mid}
+                                  title={`${mb?.config.name || mid}${isLeader ? ' (Leader)' : ''}`}
+                                  className={`rounded-full bg-[var(--surface)] p-0.5 ${
+                                    isLeader ? 'ring-1 ring-amber-500/80 z-10' : ''
+                                  }`}
+                                >
+                                  <ProceduralAvatar
+                                    botId={mid}
+                                    palette={mb?.config.avatar?.palette}
+                                    head={mb?.config.avatar?.head}
+                                    eyes={mb?.config.avatar?.eyes}
+                                    state={avatarStates[mid] || 'idle'}
+                                    size={22}
+                                  />
+                                </div>
+                              );
+                            })}
+                          </div>
+                          <span className="truncate font-mono text-[10px] text-[var(--ink-muted)]">
+                            {t.mode}
+                          </span>
                         </div>
                       </div>
                     </div>
@@ -721,6 +927,29 @@ export default function App() {
                 </>
               )}
             </div>
+
+            {/* Signed-in User Footer (hidden for passwordless desktop superadmin) */}
+            {currentUser && currentUser.role !== 'superadmin' && (
+              <div className="flex items-center justify-between border-t border-[var(--border)] px-4 py-2.5 text-xs">
+                <div className="min-w-0">
+                  <div className="truncate font-medium">{currentUser.username}</div>
+                  <div className="font-mono text-[10px] text-[var(--ink-muted)]">{currentUser.role}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await api.logout();
+                    setActiveSessionId('');
+                    qc.clear();
+                    qc.invalidateQueries({ queryKey: ['auth-me'] });
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] cursor-pointer"
+                  title="Sign out"
+                >
+                  <LogOut className="h-3.5 w-3.5" /> Sign out
+                </button>
+              </div>
+            )}
           </aside>
         )}
 
@@ -738,7 +967,32 @@ export default function App() {
                   <PanelLeftOpen className="h-4 w-4" />
                 </button>
               )}
-              {activeBot ? (
+              {activeTeam ? (
+                <div className="flex items-center -space-x-1.5">
+                  {activeTeam.member_bot_ids.map((mid) => {
+                    const mb = botById.get(mid);
+                    const isLeader = activeTeam.mode === 'leader' && activeTeam.leader_bot_id === mid;
+                    return (
+                      <div
+                        key={mid}
+                        title={`${mb?.config.name || mid}${isLeader ? ' (Leader)' : ''}`}
+                        className={`rounded-full bg-[var(--bg)] p-0.5 ${
+                          isLeader ? 'ring-1 ring-amber-500/80 z-10' : ''
+                        }`}
+                      >
+                        <ProceduralAvatar
+                          botId={mid}
+                          palette={mb?.config.avatar?.palette}
+                          head={mb?.config.avatar?.head}
+                          eyes={mb?.config.avatar?.eyes}
+                          state={avatarStates[mid] || 'idle'}
+                          size={30}
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : activeBot ? (
                 <ProceduralAvatar
                   botId={activeBot.id}
                   palette={activeBot.config.avatar?.palette}
@@ -752,16 +1006,52 @@ export default function App() {
               )}
               <div>
                 <h1 className="font-serif text-xl leading-tight">
-                  {activeBot ? activeBot.config.name : 'Tiamat Harness'}
+                  {activeTeam ? activeTeam.name : activeBot ? activeBot.config.name : 'Tiamat Harness'}
                 </h1>
                 <p className="text-[11px] text-[var(--ink-muted)]">
-                  {activeAvatarState === 'idle' ? 'Ready' : activeAvatarState}
+                  {activeTeam
+                    ? `${activeTeam.mode} team · ${activeTeam.member_bot_ids.length} members`
+                    : activeAvatarState === 'idle'
+                    ? 'Ready'
+                    : activeAvatarState}
                 </p>
               </div>
             </div>
 
             <div className="flex items-center gap-2">
-              {activeBot && (
+              {activeSessionId && (
+                <button
+                  type="button"
+                  onClick={() => setSwarmWindowOpen((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                    swarmWindowOpen
+                      ? 'border-[var(--ink)] bg-[var(--ink)] text-[var(--bg)]'
+                      : 'border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-subtle)]'
+                  }`}
+                  title="Toggle Swarm Monitor mini-window"
+                >
+                  <GitBranch className="h-3.5 w-3.5" />
+                  <span>Swarm</span>
+                  {activeSwarmCount > 0 && (
+                    <span className="rounded-full bg-amber-500/20 px-1.5 py-0.2 text-[10px] font-mono">
+                      {activeSwarmCount}
+                    </span>
+                  )}
+                </button>
+              )}
+              {activeTeam && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingTeam(activeTeam);
+                    setTeamModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer"
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" /> Edit Team
+                </button>
+              )}
+              {!activeTeam && activeBot && (
                 <>
                   <button
                     type="button"
@@ -837,39 +1127,70 @@ export default function App() {
 
               {messages
                 .filter((m) => m.role !== 'tool')
-                .map((m) => (
-                  <div
-                    key={m.id}
-                    className={m.role === 'user' ? 'flex justify-end' : 'flex items-start gap-3.5'}
-                  >
-                    {m.role === 'assistant' && (
-                      <ProceduralAvatar
-                        botId={m.author_name || activeBot?.id || 'tiamat'}
-                        palette={activeBot?.config.avatar?.palette}
-                        head={activeBot?.config.avatar?.head}
-                        eyes={activeBot?.config.avatar?.eyes}
-                        state="idle"
-                        size={32}
-                        className="mt-0.5"
-                      />
-                    )}
+                .map((m) => {
+                  let parsedToolCalls: { id: string; name: string; arguments: string }[] = [];
+                  if (m.role === 'assistant' && m.tool_calls_json) {
+                    try {
+                      parsedToolCalls = JSON.parse(m.tool_calls_json);
+                    } catch {
+                      // ignore malformed JSON
+                    }
+                  }
+                  return (
                     <div
-                      className={
-                        m.role === 'user'
-                          ? 'max-w-[80%] rounded-2xl bg-[var(--surface-subtle)] px-4 py-3 text-sm leading-relaxed'
-                          : 'min-w-0 flex-1'
-                      }
+                      key={m.id}
+                      className={m.role === 'user' ? 'flex justify-end' : 'flex items-start gap-3.5'}
                     >
-                      {m.role === 'assistant' && m.reasoning && <ReasoningCard reasoning={m.reasoning} />}
-                      <div className="tiamat-prose text-[15px]">
-                        <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
+                      {m.role === 'assistant' && (() => {
+                        const speaker = (m.author_name ? botById.get(m.author_name) : undefined) ?? activeBot;
+                        return (
+                          <ProceduralAvatar
+                            botId={m.author_name || speaker?.id || 'tiamat'}
+                            palette={speaker?.config.avatar?.palette}
+                            head={speaker?.config.avatar?.head}
+                            eyes={speaker?.config.avatar?.eyes}
+                            state="idle"
+                            size={32}
+                            className="mt-0.5"
+                          />
+                        );
+                      })()}
+                      <div
+                        className={
+                          m.role === 'user'
+                            ? 'max-w-[80%] rounded-2xl bg-[var(--surface-subtle)] px-4 py-3 text-sm leading-relaxed'
+                            : 'min-w-0 flex-1 space-y-2'
+                        }
+                      >
+                        {m.role === 'assistant' && m.reasoning && <ReasoningCard reasoning={m.reasoning} />}
+                        {m.content && (
+                          <div className="tiamat-prose text-[15px]">
+                            <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
+                          </div>
+                        )}
+                        {parsedToolCalls.length > 0 && (
+                          <div className="pt-1">
+                            {parsedToolCalls.map((tc) => (
+                              <ToolCallCard
+                                key={tc.id}
+                                tool={{
+                                  call_id: tc.id,
+                                  name: tc.name,
+                                  args: tc.arguments,
+                                  result: toolResultByCallId.get(tc.id),
+                                  status: toolResultByCallId.has(tc.id) ? 'ok' : 'running',
+                                }}
+                              />
+                            ))}
+                          </div>
+                        )}
                       </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
 
-              {/* Live Streaming Turn */}
-              {(isStreaming || streamContent || streamReasoning || liveTools.length > 0 || pendingApprovals.length > 0) && (
+              {/* Live Streaming Turn — Strictly Chronological Segments */}
+              {(isStreaming || liveSegments.length > 0 || pendingApprovals.length > 0) && (
                 <div className="flex items-start gap-3.5">
                   <ProceduralAvatar
                     botId={activeBot?.id || 'tiamat'}
@@ -880,23 +1201,27 @@ export default function App() {
                     size={32}
                     className="mt-0.5"
                   />
-                  <div className="min-w-0 flex-1">
-                    {streamReasoning && <ReasoningCard reasoning={streamReasoning} streaming={isStreaming} />}
-                    {teamHandoffs.map((h, i) => (
-                      <TeamHandoffCard key={i} handoff={h} />
-                    ))}
+                  <div className="min-w-0 flex-1 space-y-2">
+                    {liveSegments.map((seg) => {
+                      switch (seg.kind) {
+                        case 'reasoning':
+                          return <ReasoningCard key={seg.id} reasoning={seg.text} streaming={isStreaming} />;
+                        case 'text':
+                          return (
+                            <div key={seg.id} className="tiamat-prose text-[15px]">
+                              <ReactMarkdown remarkPlugins={[remarkGfm]}>{seg.text}</ReactMarkdown>
+                            </div>
+                          );
+                        case 'tool':
+                          return <ToolCallCard key={seg.tool.call_id} tool={seg.tool} />;
+                        case 'handoff':
+                          return <TeamHandoffCard key={seg.id} handoff={seg.handoff} />;
+                      }
+                    })}
                     {swarmUpdates.length > 0 && <SwarmTreeCard items={swarmUpdates} />}
-                    {liveTools.map((t) => (
-                      <ToolCallCard key={t.call_id} tool={t} />
-                    ))}
                     {pendingApprovals.map((a) => (
                       <ApprovalGateCard key={a.approval_id} approval={a} onDecision={handleApproval} />
                     ))}
-                    {streamContent && (
-                      <div className="tiamat-prose text-[15px]">
-                        <ReactMarkdown remarkPlugins={[remarkGfm]}>{streamContent}</ReactMarkdown>
-                      </div>
-                    )}
                   </div>
                 </div>
               )}
@@ -937,7 +1262,26 @@ export default function App() {
                 className="w-full resize-none bg-transparent px-5 pt-4 pb-2 text-sm text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:outline-none"
               />
               <div className="flex items-center justify-between px-4 pb-3 pt-1">
-                <div className="flex items-center gap-2 text-xs text-[var(--ink-muted)]">
+                <div className="flex items-center gap-2 text-xs text-[var(--ink-muted)] flex-wrap">
+                  <select
+                    value={effortLevel}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setEffortLevel(val);
+                      try {
+                        localStorage.setItem('tiamat_effort', val);
+                      } catch {
+                        // ignore
+                      }
+                    }}
+                    title="Reasoning effort level"
+                    className="rounded-full border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink)] focus:outline-none cursor-pointer"
+                  >
+                    <option value="">Effort: Auto</option>
+                    <option value="low">Effort: Low</option>
+                    <option value="medium">Effort: Medium</option>
+                    <option value="high">Effort: High</option>
+                  </select>
                   {modelOptions.length > 0 ? (
                     <select
                       value={`${selectedProvider}::${selectedModel}`}
@@ -963,6 +1307,44 @@ export default function App() {
                       <Settings className="h-3 w-3" /> No models configured — Open Settings
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={handlePickWorkspace}
+                    disabled={pickingFolder}
+                    title={activeWorkspaceDir || 'Select workspace folder for this session'}
+                    className={`inline-flex max-w-[180px] items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                      activeWorkspaceDir
+                        ? 'border-[var(--ink)]/30 bg-[var(--surface-subtle)] text-[var(--ink)]'
+                        : 'border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    <FolderOpen className="h-3 w-3 shrink-0" />
+                    <span className="truncate">{pickingFolder ? 'Choosing…' : workspaceLabel}</span>
+                    {activeWorkspaceDir && (
+                      <span
+                        role="button"
+                        onClick={handleClearWorkspace}
+                        title="Reset to default bot workspace"
+                        className="ml-0.5 rounded-full p-0.5 hover:bg-[var(--border)]"
+                      >
+                        <X className="h-2.5 w-2.5" />
+                      </span>
+                    )}
+                  </button>
+                  <select
+                    value={defaults.execution_mode || 'external_only'}
+                    onChange={async (e) => {
+                      await api.updateDefaults({ execution_mode: e.target.value as ExecutionMode });
+                      qc.invalidateQueries({ queryKey: ['providers'] });
+                    }}
+                    title="Tool & Python execution approval policy"
+                    className="rounded-full border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink)] focus:outline-none cursor-pointer"
+                  >
+                    <option value="prompt_each">Exec: Ask Each</option>
+                    <option value="external_only">Exec: External Only</option>
+                    <option value="yolo">Exec: YOLO</option>
+                    <option value="team_lead">Exec: Team Lead</option>
+                  </select>
                   <span className="inline-flex items-center gap-1 rounded-full bg-[var(--surface-subtle)] px-2.5 py-1 text-[11px]">
                     <Wrench className="h-3 w-3" />
                     {mcpToolsQuery.data?.tools.length ?? 0} tools
@@ -981,6 +1363,15 @@ export default function App() {
           </div>
         </main>
       </div>
+
+      {/* Floating Swarm Monitor Mini-Window */}
+      <SwarmMonitorWindow
+        open={swarmWindowOpen && !!activeSessionId}
+        liveSwarm={swarmUpdates}
+        persistedTraces={persistedSwarmTraces}
+        handoffs={teamHandoffs}
+        onClose={() => setSwarmWindowOpen(false)}
+      />
 
       {/* Elemental Floor Easter Egg Toast */}
       {floorToast && (
@@ -1069,13 +1460,31 @@ export default function App() {
         onChanged={() => qc.invalidateQueries({ queryKey: ['bots'] })}
       />
 
+      {/* Team Create / Edit / Delete Modal */}
+      <TeamEditorModal
+        open={teamModalOpen}
+        team={editingTeam}
+        bots={bots}
+        onClose={() => setTeamModalOpen(false)}
+        onSaved={() => qc.invalidateQueries({ queryKey: ['teams'] })}
+        onDeleted={() => {
+          if (activeTeam && editingTeam && activeTeam.id === editingTeam.id) {
+            setActiveSessionId('');
+          }
+        }}
+      />
+
       {/* Settings & API Providers Modal */}
       <SettingsModal
         open={settingsOpen}
         providers={providers}
         defaults={defaults}
+        currentUser={currentUser}
         onClose={() => setSettingsOpen(false)}
-        onChanged={() => qc.invalidateQueries({ queryKey: ['providers'] })}
+        onChanged={() => {
+          qc.invalidateQueries({ queryKey: ['providers'] });
+          qc.invalidateQueries({ queryKey: ['auth-me'] });
+        }}
       />
     </div>
   );

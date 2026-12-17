@@ -1,12 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, KeyRound, Loader2, RefreshCw, Trash2, X } from 'lucide-react';
+import { CheckCircle2, KeyRound, Loader2, RefreshCw, Shield, Trash2, UserPlus, Users, X } from 'lucide-react';
 import { api } from '../api';
-import type { ProviderConfig } from '../types';
+import type { AppDefaults, ExecutionMode, ProviderConfig, User } from '../types';
 
 interface SettingsModalProps {
   open: boolean;
   providers: ProviderConfig[];
-  defaults: { provider: string; model: string; theme: string };
+  defaults: AppDefaults;
+  currentUser?: User | null;
   onClose: () => void;
   onChanged: () => void;
 }
@@ -15,14 +16,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   providers,
   defaults,
+  currentUser,
   onClose,
   onChanged,
 }) => {
+  const canManageUsers = currentUser?.role === 'superadmin' || currentUser?.role === 'admin';
+  const [section, setSection] = useState<'providers' | 'users'>('providers');
   const [selectedName, setSelectedName] = useState<string>('openai');
   const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [baseUrlDraft, setBaseUrlDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  // Users management state
+  const [users, setUsers] = useState<User[]>([]);
+  const [newUsername, setNewUsername] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [newRole, setNewRole] = useState<'user' | 'admin'>('user');
+  const [userMsg, setUserMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  const loadUsers = () => {
+    if (!canManageUsers) return;
+    api
+      .listUsers()
+      .then((res) => setUsers(res.users ?? []))
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    if (open && section === 'users') {
+      loadUsers();
+    }
+  }, [open, section]);
 
   const selected = useMemo(
     () => providers.find((p) => p.name === selectedName) ?? providers[0],
@@ -140,11 +165,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       <div className="flex h-[82vh] max-h-[720px] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--bg)] shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-[var(--border)] px-6 py-4">
-          <div>
-            <h2 className="font-serif text-2xl leading-tight">Settings &amp; API Providers</h2>
-            <p className="text-xs text-[var(--ink-muted)]">
-              Add an API key (or configure Local) to auto-detect models. Only verified models can be used.
-            </p>
+          <div className="flex items-center gap-6">
+            <div>
+              <h2 className="font-serif text-2xl leading-tight">Settings</h2>
+              <p className="text-xs text-[var(--ink-muted)]">
+                Configure API providers, default models, and user accounts.
+              </p>
+            </div>
+            {canManageUsers && (
+              <div className="flex rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setSection('providers')}
+                  className={`rounded-lg px-3 py-1 font-medium transition-colors cursor-pointer ${
+                    section === 'providers'
+                      ? 'bg-[var(--ink)] text-[var(--bg)]'
+                      : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  API Providers
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSection('users')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 font-medium transition-colors cursor-pointer ${
+                    section === 'users'
+                      ? 'bg-[var(--ink)] text-[var(--bg)]'
+                      : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  <Users className="h-3.5 w-3.5" /> Users
+                </button>
+              </div>
+            )}
           </div>
           <button
             type="button"
@@ -155,27 +208,193 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
-        {/* Default Model Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--surface)]/60 px-6 py-3">
-          <div className="text-xs font-medium text-[var(--ink-muted)]">Default Model</div>
-          {configuredModels.length > 0 ? (
-            <select
-              value={defaults.provider && defaults.model ? `${defaults.provider}::${defaults.model}` : ''}
-              onChange={(e) => handleDefaultModelChange(e.target.value)}
-              className="min-w-[260px] rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] focus:outline-none"
+        {section === 'users' && canManageUsers ? (
+          <div className="flex-1 overflow-y-auto p-6 space-y-6">
+            {/* Opt-in Admin Privacy Override (OFF by default) */}
+            <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 max-w-2xl flex items-center justify-between gap-4">
+              <div>
+                <div className="text-xs font-semibold">Admin Cross-User Visibility (Opt-In)</div>
+                <p className="text-[11px] text-[var(--ink-muted)] mt-0.5">
+                  Deactivated by default. When enabled, admin accounts can view other users&apos; private bots, teams, and sessions.
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs font-medium shrink-0 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(defaults.admin_see_all)}
+                  onChange={async (e) => {
+                    await api.updateDefaults({ admin_see_all: e.target.checked });
+                    onChanged();
+                  }}
+                />
+                <span>{defaults.admin_see_all ? 'Enabled' : 'Disabled'}</span>
+              </label>
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setBusy(true);
+                setUserMsg(null);
+                try {
+                  await api.createUser({
+                    username: newUsername.trim(),
+                    password: newPassword,
+                    role: newRole,
+                  });
+                  setNewUsername('');
+                  setNewPassword('');
+                  setNewRole('user');
+                  setUserMsg({ kind: 'ok', text: 'User created successfully.' });
+                  loadUsers();
+                  onChanged();
+                } catch (err) {
+                  setUserMsg({ kind: 'err', text: err instanceof Error ? err.message : String(err) });
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4 max-w-2xl"
             >
-              {!defaults.provider && <option value="">Select a default model…</option>}
-              {configuredModels.map((m) => (
-                <option key={`${m.provider}::${m.model}`} value={`${m.provider}::${m.model}`}>
-                  {m.label}
-                </option>
-              ))}
+              <div className="flex items-center gap-2 text-sm font-semibold">
+                <UserPlus className="h-4 w-4" /> Create Web User
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <input
+                  required
+                  value={newUsername}
+                  onChange={(e) => setNewUsername(e.target.value)}
+                  placeholder="Username"
+                  className="rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs focus:outline-none"
+                />
+                <input
+                  required
+                  type="password"
+                  minLength={4}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="Password (min 4 chars)"
+                  className="rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs focus:outline-none"
+                />
+                <select
+                  value={newRole}
+                  onChange={(e) => setNewRole(e.target.value as 'user' | 'admin')}
+                  className="rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs focus:outline-none"
+                >
+                  <option value="user">User</option>
+                  <option value="admin">Admin</option>
+                </select>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-[11px] text-[var(--ink-muted)]">
+                  Users can sign into the web interface and access public or shared bots.
+                </span>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--ink)] px-4 py-2 text-xs font-medium text-[var(--bg)] hover:opacity-90 disabled:opacity-40 cursor-pointer"
+                >
+                  <UserPlus className="h-3.5 w-3.5" /> Create User
+                </button>
+              </div>
+              {userMsg && (
+                <div
+                  className={`rounded-xl border px-3 py-2 text-xs ${
+                    userMsg.kind === 'ok'
+                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  {userMsg.text}
+                </div>
+              )}
+            </form>
+
+            <div className="space-y-2 max-w-2xl">
+              <div className="text-xs font-medium text-[var(--ink-muted)]">
+                Existing Web Users ({users.length})
+              </div>
+              {users.length === 0 ? (
+                <p className="rounded-xl border border-dashed border-[var(--border)] p-6 text-center text-xs text-[var(--ink-muted)]">
+                  No web users created yet. Only the local desktop <code>superadmin</code> account is active.
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {users.map((u) => (
+                    <div
+                      key={u.id}
+                      className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5"
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <Shield className="h-4 w-4 text-[var(--ink-muted)]" />
+                        <div>
+                          <div className="text-xs font-medium">{u.username}</div>
+                          <div className="font-mono text-[10px] text-[var(--ink-muted)]">{u.role}</div>
+                        </div>
+                      </div>
+                      {u.id !== currentUser?.id && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (window.confirm(`Delete user "${u.username}"?`)) {
+                              await api.deleteUser(u.id);
+                              loadUsers();
+                              onChanged();
+                            }
+                          }}
+                          className="rounded-lg p-1.5 text-[var(--ink-muted)] hover:bg-rose-500/10 hover:text-rose-500 cursor-pointer"
+                          title="Delete user"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : (
+        <>
+
+        {/* Default Model & Execution Mode Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--surface)]/60 px-6 py-3">
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-medium text-[var(--ink-muted)]">Default Model</span>
+            {configuredModels.length > 0 ? (
+              <select
+                value={defaults.provider && defaults.model ? `${defaults.provider}::${defaults.model}` : ''}
+                onChange={(e) => handleDefaultModelChange(e.target.value)}
+                className="min-w-[220px] rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] focus:outline-none"
+              >
+                {!defaults.provider && <option value="">Select a default model…</option>}
+                {configuredModels.map((m) => (
+                  <option key={`${m.provider}::${m.model}`} value={`${m.provider}::${m.model}`}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span className="text-xs text-[var(--ink-muted)]">No models detected yet</span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-medium text-[var(--ink-muted)]">Execution Mode</span>
+            <select
+              value={defaults.execution_mode || 'external_only'}
+              onChange={async (e) => {
+                await api.updateDefaults({ execution_mode: e.target.value as ExecutionMode });
+                onChanged();
+              }}
+              className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] focus:outline-none cursor-pointer"
+            >
+              <option value="prompt_each">Ask User on Every Tool / Python Call</option>
+              <option value="external_only">Ask Only for External Resources</option>
+              <option value="yolo">YOLO Mode (Fully Independent)</option>
+              <option value="team_lead">Team Lead Authorization (In Teams)</option>
             </select>
-          ) : (
-            <span className="text-xs text-[var(--ink-muted)]">
-              No models detected yet — configure a provider below.
-            </span>
-          )}
+          </div>
         </div>
 
         {/* Split Body */}
@@ -323,6 +542,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           )}
         </div>
+        </>
+        )}
       </div>
     </div>
   );

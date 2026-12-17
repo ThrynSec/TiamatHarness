@@ -20,11 +20,27 @@ type Session struct {
 	Kind            string    `json:"kind"` // 'bot_chat' | 'heartbeat' | 'discord' | 'team'
 	BotID           string    `json:"bot_id,omitempty"`
 	TeamID          string    `json:"team_id,omitempty"`
+	UserID          string    `json:"user_id,omitempty"`
 	ExternalID      string    `json:"external_id,omitempty"`
 	Title           string    `json:"title"`
+	WorkspaceDir    string    `json:"workspace_dir,omitempty"`
 	ParentSessionID string    `json:"parent_session_id,omitempty"`
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+type User struct {
+	ID           string    `json:"id"`
+	Username     string    `json:"username"`
+	PasswordHash string    `json:"-"`
+	Role         string    `json:"role"` // 'superadmin' | 'admin' | 'user'
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+type AuthSession struct {
+	Token     string
+	UserID    string
+	ExpiresAt time.Time
 }
 
 type Message struct {
@@ -78,6 +94,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     team_id TEXT,
     external_id TEXT,
     title TEXT,
+    workspace_dir TEXT,
     parent_session_id TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
@@ -133,6 +150,21 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_archive USING fts5(
     fact,
     archived_at
 );
+
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'user',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    token TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    expires_at DATETIME NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
 `
 
 // Open initializes SQLite in WAL mode with foreign keys enabled and runs schema migrations.
@@ -161,6 +193,9 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("apply schema migrations: %w", err)
 	}
+	// Safe idempotent migrations for existing databases.
+	_, _ = db.Exec(`ALTER TABLE sessions ADD COLUMN workspace_dir TEXT;`)
+	_, _ = db.Exec(`ALTER TABLE sessions ADD COLUMN user_id TEXT;`)
 
 	return &Store{db: db}, nil
 }
@@ -193,10 +228,10 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error
 		sess.UpdatedAt = now
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO sessions (id, kind, bot_id, team_id, external_id, title, parent_session_id, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, sess.ID, sess.Kind, nullStr(sess.BotID), nullStr(sess.TeamID), nullStr(sess.ExternalID),
-		sess.Title, nullStr(sess.ParentSessionID), sess.CreatedAt, sess.UpdatedAt)
+		INSERT INTO sessions (id, kind, bot_id, team_id, user_id, external_id, title, workspace_dir, parent_session_id, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, sess.ID, sess.Kind, nullStr(sess.BotID), nullStr(sess.TeamID), nullStr(sess.UserID), nullStr(sess.ExternalID),
+		sess.Title, nullStr(sess.WorkspaceDir), nullStr(sess.ParentSessionID), sess.CreatedAt, sess.UpdatedAt)
 	if err != nil {
 		return Session{}, fmt.Errorf("insert session: %w", err)
 	}
@@ -205,13 +240,13 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error
 
 func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, kind, COALESCE(bot_id,''), COALESCE(team_id,''), COALESCE(external_id,''),
-		       COALESCE(title,''), COALESCE(parent_session_id,''), created_at, updated_at
+		SELECT id, kind, COALESCE(bot_id,''), COALESCE(team_id,''), COALESCE(user_id,''), COALESCE(external_id,''),
+		       COALESCE(title,''), COALESCE(workspace_dir,''), COALESCE(parent_session_id,''), created_at, updated_at
 		FROM sessions WHERE id = ?
 	`, id)
 	var sess Session
-	if err := row.Scan(&sess.ID, &sess.Kind, &sess.BotID, &sess.TeamID, &sess.ExternalID,
-		&sess.Title, &sess.ParentSessionID, &sess.CreatedAt, &sess.UpdatedAt); err != nil {
+	if err := row.Scan(&sess.ID, &sess.Kind, &sess.BotID, &sess.TeamID, &sess.UserID, &sess.ExternalID,
+		&sess.Title, &sess.WorkspaceDir, &sess.ParentSessionID, &sess.CreatedAt, &sess.UpdatedAt); err != nil {
 		return Session{}, err
 	}
 	return sess, nil
@@ -219,8 +254,8 @@ func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
 
 func (s *Store) ListSessions(ctx context.Context, botID, kind string) ([]Session, error) {
 	query := `
-		SELECT id, kind, COALESCE(bot_id,''), COALESCE(team_id,''), COALESCE(external_id,''),
-		       COALESCE(title,''), COALESCE(parent_session_id,''), created_at, updated_at
+		SELECT id, kind, COALESCE(bot_id,''), COALESCE(team_id,''), COALESCE(user_id,''), COALESCE(external_id,''),
+		       COALESCE(title,''), COALESCE(workspace_dir,''), COALESCE(parent_session_id,''), created_at, updated_at
 		FROM sessions WHERE 1=1
 	`
 	var args []any
@@ -243,8 +278,8 @@ func (s *Store) ListSessions(ctx context.Context, botID, kind string) ([]Session
 	var out []Session
 	for rows.Next() {
 		var sess Session
-		if err := rows.Scan(&sess.ID, &sess.Kind, &sess.BotID, &sess.TeamID, &sess.ExternalID,
-			&sess.Title, &sess.ParentSessionID, &sess.CreatedAt, &sess.UpdatedAt); err != nil {
+		if err := rows.Scan(&sess.ID, &sess.Kind, &sess.BotID, &sess.TeamID, &sess.UserID, &sess.ExternalID,
+			&sess.Title, &sess.WorkspaceDir, &sess.ParentSessionID, &sess.CreatedAt, &sess.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, sess)
@@ -256,6 +291,13 @@ func (s *Store) UpdateSessionTitle(ctx context.Context, id, title string) error 
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?
 	`, title, time.Now().UTC(), id)
+	return err
+}
+
+func (s *Store) UpdateSessionWorkspace(ctx context.Context, id, workspaceDir string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE sessions SET workspace_dir = ?, updated_at = ? WHERE id = ?
+	`, nullStr(workspaceDir), time.Now().UTC(), id)
 	return err
 }
 
@@ -434,6 +476,114 @@ func (s *Store) SearchMemoryArchive(ctx context.Context, botID, query string, li
 		out = append(out, f)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) CreateUser(ctx context.Context, u User) (User, error) {
+	if u.ID == "" {
+		u.ID = uuid.NewString()
+	}
+	if u.Role == "" {
+		u.Role = "user"
+	}
+	if u.CreatedAt.IsZero() {
+		u.CreatedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO users (id, username, password_hash, role, created_at)
+		VALUES (?, ?, ?, ?, ?)
+	`, u.ID, u.Username, u.PasswordHash, u.Role, u.CreatedAt)
+	if err != nil {
+		return User{}, fmt.Errorf("create user: %w", err)
+	}
+	return u, nil
+}
+
+func (s *Store) GetUserByUsername(ctx context.Context, username string) (User, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, username, password_hash, role, created_at FROM users WHERE LOWER(username) = LOWER(?)
+	`, username)
+	var u User
+	if err := row.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.CreatedAt); err != nil {
+		return User{}, err
+	}
+	return u, nil
+}
+
+func (s *Store) GetUserByID(ctx context.Context, id string) (User, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, username, password_hash, role, created_at FROM users WHERE id = ?
+	`, id)
+	var u User
+	if err := row.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.CreatedAt); err != nil {
+		return User{}, err
+	}
+	return u, nil
+}
+
+func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, username, password_hash, role, created_at FROM users ORDER BY created_at ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []User
+	for rows.Next() {
+		var u User
+		if err := rows.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CountUsers(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&n)
+	return n, err
+}
+
+func (s *Store) DeleteUser(ctx context.Context, id string) error {
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM auth_sessions WHERE user_id = ?`, id)
+	res, err := s.db.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+func (s *Store) CreateAuthSession(ctx context.Context, token, userID string, ttl time.Duration) error {
+	exp := time.Now().UTC().Add(ttl)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO auth_sessions (token, user_id, expires_at) VALUES (?, ?, ?)
+	`, token, userID, exp)
+	return err
+}
+
+func (s *Store) GetAuthSession(ctx context.Context, token string) (AuthSession, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT token, user_id, expires_at FROM auth_sessions WHERE token = ?
+	`, token)
+	var a AuthSession
+	if err := row.Scan(&a.Token, &a.UserID, &a.ExpiresAt); err != nil {
+		return AuthSession{}, err
+	}
+	if time.Now().UTC().After(a.ExpiresAt) {
+		_ = s.DeleteAuthSession(ctx, token)
+		return AuthSession{}, sql.ErrNoRows
+	}
+	return a, nil
+}
+
+func (s *Store) DeleteAuthSession(ctx context.Context, token string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM auth_sessions WHERE token = ?`, token)
+	return err
 }
 
 func nullStr(v string) any {
