@@ -47,6 +47,7 @@ export const api = {
     theme?: string;
     admin_see_all?: boolean;
     execution_mode?: ExecutionMode;
+    max_tool_iterations?: number;
   }) =>
     req<{ defaults: AppDefaults }>('/api/config/defaults', {
       method: 'PUT',

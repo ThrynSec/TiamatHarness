@@ -23,11 +23,12 @@ type ServerConfig struct {
 }
 
 type DefaultsConfig struct {
-	Provider      string `yaml:"provider" json:"provider"`
-	Model         string `yaml:"model" json:"model"`
-	Theme         string `yaml:"theme" json:"theme"`
-	AdminSeeAll   bool   `yaml:"admin_see_all,omitempty" json:"admin_see_all"`
-	ExecutionMode string `yaml:"execution_mode,omitempty" json:"execution_mode"` // "prompt_each" | "external_only" | "yolo" | "team_lead"
+	Provider          string `yaml:"provider" json:"provider"`
+	Model             string `yaml:"model" json:"model"`
+	Theme             string `yaml:"theme" json:"theme"`
+	AdminSeeAll       bool   `yaml:"admin_see_all,omitempty" json:"admin_see_all"`
+	ExecutionMode     string `yaml:"execution_mode,omitempty" json:"execution_mode"` // "prompt_each" | "external_only" | "yolo" | "team_lead"
+	MaxToolIterations int    `yaml:"max_tool_iterations,omitempty" json:"max_tool_iterations"`
 }
 
 type ProviderConfig struct {
@@ -193,9 +194,10 @@ func DefaultConfig(homeDir string) *Config {
 			Port: 8420,
 		},
 		Defaults: DefaultsConfig{
-			Theme:         "light",
-			AdminSeeAll:   false,
-			ExecutionMode: "external_only",
+			Theme:             "light",
+			AdminSeeAll:       false,
+			ExecutionMode:     "external_only",
+			MaxToolIterations: 30,
 		},
 		Providers:  PresetProviders(),
 		MCPServers: map[string]MCPServerConfig{},
@@ -277,6 +279,9 @@ func Load(homeDir string) (*Config, error) {
 	}
 	if cfg.MCPServers == nil {
 		cfg.MCPServers = map[string]MCPServerConfig{}
+	}
+	if cfg.Defaults.MaxToolIterations <= 0 {
+		cfg.Defaults.MaxToolIterations = 30
 	}
 	cfg.EnsurePresetProviders()
 	return cfg, nil

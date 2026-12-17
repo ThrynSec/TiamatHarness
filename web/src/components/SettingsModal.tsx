@@ -395,6 +395,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <option value="team_lead">Team Lead Authorization (In Teams)</option>
             </select>
           </div>
+
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-medium text-[var(--ink-muted)]" title="Maximum sequential tool rounds per turn (1–200)">
+              Max Tool Iterations
+            </span>
+            <input
+              type="number"
+              min={1}
+              max={200}
+              defaultValue={defaults.max_tool_iterations ?? 30}
+              key={defaults.max_tool_iterations ?? 30}
+              onBlur={async (e) => {
+                const v = Math.max(1, Math.min(200, Number(e.target.value) || 30));
+                if (v !== (defaults.max_tool_iterations ?? 30)) {
+                  await api.updateDefaults({ max_tool_iterations: v });
+                  onChanged();
+                }
+              }}
+              className="w-20 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink)] focus:outline-none"
+            />
+          </div>
         </div>
 
         {/* Split Body */}

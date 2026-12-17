@@ -530,11 +530,12 @@ func (s *Server) handleDetectProviderModels(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) handleUpdateDefaults(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Provider      string `json:"provider"`
-		Model         string `json:"model"`
-		Theme         string `json:"theme"`
-		AdminSeeAll   *bool  `json:"admin_see_all"`
-		ExecutionMode string `json:"execution_mode"`
+		Provider          string `json:"provider"`
+		Model             string `json:"model"`
+		Theme             string `json:"theme"`
+		AdminSeeAll       *bool  `json:"admin_see_all"`
+		ExecutionMode     string `json:"execution_mode"`
+		MaxToolIterations *int   `json:"max_tool_iterations"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
@@ -568,6 +569,16 @@ func (s *Server) handleUpdateDefaults(w http.ResponseWriter, r *http.Request) {
 	switch body.ExecutionMode {
 	case mcp.ExecModePromptEach, mcp.ExecModeExternalOnly, mcp.ExecModeYOLO, mcp.ExecModeTeamLead:
 		s.cfg.Defaults.ExecutionMode = body.ExecutionMode
+	}
+	if body.MaxToolIterations != nil {
+		v := *body.MaxToolIterations
+		if v < 1 {
+			v = 1
+		}
+		if v > 200 {
+			v = 200
+		}
+		s.cfg.Defaults.MaxToolIterations = v
 	}
 	if err := config.Save(s.cfg); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -1617,8 +1628,13 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 		return
 	}
 
-	const maxToolIterations = 10
-	for iter := 0; iter < maxToolIterations; iter++ {
+	maxToolIterations := s.cfg.Defaults.MaxToolIterations
+	if maxToolIterations <= 0 {
+		maxToolIterations = 30
+	}
+	// Run up to maxToolIterations tool rounds, plus one final tool-free wrap-up turn if the limit is hit.
+	for iter := 0; iter <= maxToolIterations; iter++ {
+		isWrapUp := iter == maxToolIterations
 		history, err := s.store.ListMessages(ctx, sess.ID)
 		if err != nil {
 			emitAvatar("error")
@@ -1656,8 +1672,16 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 				dynParts = append(dynParts, digest)
 			}
 		}
+		if isWrapUp {
+			dynParts = append(dynParts, fmt.Sprintf("Note: You have reached the configured limit of %d tool iterations. Do not call any more tools; provide a clear summary of your progress and findings to the user.", maxToolIterations))
+		}
 		if len(dynParts) > 0 {
 			chatMsgs = harness.AttachDynamicContext(chatMsgs, strings.Join(dynParts, "\n\n"))
+		}
+
+		turnTools := tools
+		if isWrapUp {
+			turnTools = nil
 		}
 
 		emitAvatar("thinking")
@@ -1667,7 +1691,7 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 			Model:           modelID,
 			System:          systemPrompt,
 			Messages:        chatMsgs,
-			Tools:           tools,
+			Tools:           turnTools,
 			ReasoningEffort: req.ReasoningEffort,
 		})
 		if err != nil {

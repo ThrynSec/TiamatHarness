@@ -138,6 +138,7 @@ export interface AppDefaults {
   theme: string;
   admin_see_all?: boolean;
   execution_mode?: ExecutionMode;
+  max_tool_iterations?: number;
 }
 
 export interface TeamConfig {
