@@ -20,6 +20,11 @@ export const HEAD_SHAPES: { id: AvatarHead; label: string }[] = [
   { id: 'frilled', label: 'Frilled' },
   { id: 'wyrm', label: 'Wyrm' },
   { id: 'hatchling', label: 'Hatchling' },
+  { id: 'drake', label: 'Drake' },
+  { id: 'serpent', label: 'Serpent' },
+  { id: 'gargoyle', label: 'Gargoyle' },
+  { id: 'hydra', label: 'Hydra' },
+  { id: 'crystal', label: 'Crystal' },
 ];
 
 export const EYE_SHAPES: { id: AvatarEyes; label: string }[] = [
@@ -157,6 +162,78 @@ export const ProceduralAvatar: React.FC<ProceduralAvatarProps> = ({
             />
             <circle cx="28.8" cy="43" r="1.25" fill={eyeColor} opacity="0.48" />
             <circle cx="35.2" cy="43" r="1.25" fill={eyeColor} opacity="0.48" />
+          </g>
+        );
+      case 'drake':
+        // Armored drake with serrated top ridge & broad sturdy jaw
+        return (
+          <g>
+            <path
+              d="M 15 19 L 19 10 L 25 14 L 32 6 L 39 14 L 45 10 L 49 19 L 55 28 L 53 44 L 44 53 L 32 55 L 20 53 L 11 44 L 9 28 Z"
+              fill={bgFill}
+            />
+            <circle cx="28" cy="44" r="1.35" fill={eyeColor} opacity="0.52" />
+            <circle cx="36" cy="44" r="1.35" fill={eyeColor} opacity="0.52" />
+          </g>
+        );
+      case 'serpent':
+        // Celestial Eastern dragon with antler horns & flowing whiskers
+        return (
+          <g>
+            <path
+              d="M 20 17 L 14 6 L 19 11 L 22 5 L 25 14 Q 32 11 39 14 L 42 5 L 45 11 L 50 6 L 44 17 Q 51 24 51 34 Q 50 47 41 53 Q 36 57 32 57 Q 28 57 23 53 Q 14 47 13 34 Q 13 24 20 17 Z"
+              fill={bgFill}
+            />
+            <path
+              d="M 15 41 Q 7 43 6 49 M 49 41 Q 57 43 58 49"
+              fill="none"
+              stroke={bgFill}
+              strokeWidth="2.4"
+              strokeLinecap="round"
+            />
+            <circle cx="28.5" cy="44" r="1.25" fill={eyeColor} opacity="0.5" />
+            <circle cx="35.5" cy="44" r="1.25" fill={eyeColor} opacity="0.5" />
+          </g>
+        );
+      case 'gargoyle':
+        // Sharp gothic winged-ear horns & chiseled angular chin
+        return (
+          <g>
+            <path
+              d="M 16 19 L 6 5 L 14 27 L 8 34 L 16 42 L 24 56 L 32 53 L 40 56 L 48 42 L 56 34 L 50 27 L 58 5 L 48 19 Q 40 13 32 13 Q 24 13 16 19 Z"
+              fill={bgFill}
+            />
+            <circle cx="28.5" cy="43.5" r="1.3" fill={eyeColor} opacity="0.55" />
+            <circle cx="35.5" cy="43.5" r="1.3" fill={eyeColor} opacity="0.55" />
+          </g>
+        );
+      case 'hydra':
+        // Regal Tiamat-inspired multi-spired crest with flared side horns
+        return (
+          <g>
+            <path
+              d="M 17 20 L 8 10 L 14 23 L 6 29 L 13 36 L 10 44 L 21 51 L 32 57 L 43 51 L 54 44 L 51 36 L 58 29 L 50 23 L 56 10 L 47 20 L 41 7 L 36 16 L 32 4 L 28 16 L 23 7 Z"
+              fill={bgFill}
+            />
+            <circle cx="28.5" cy="44.5" r="1.3" fill={eyeColor} opacity="0.52" />
+            <circle cx="35.5" cy="44.5" r="1.3" fill={eyeColor} opacity="0.52" />
+          </g>
+        );
+      case 'crystal':
+        // Faceted geometric gem-dragon with prismatic horns
+        return (
+          <g>
+            <polygon
+              points="18,17 11,6 25,13 32,7 39,13 53,6 46,17 55,29 51,43 39,55 32,57 25,55 13,43 9,29"
+              fill={bgFill}
+            />
+            <polygon
+              points="25,13 32,7 39,13 32,19"
+              fill="#FFFFFF"
+              opacity="0.22"
+            />
+            <circle cx="28.5" cy="44" r="1.25" fill={eyeColor} opacity="0.5" />
+            <circle cx="35.5" cy="44" r="1.25" fill={eyeColor} opacity="0.5" />
           </g>
         );
       case 'horned':

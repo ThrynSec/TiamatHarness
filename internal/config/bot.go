@@ -16,7 +16,7 @@ type BotConfig struct {
 
 type AvatarConfig struct {
 	Palette string `yaml:"palette,omitempty" json:"palette,omitempty"`
-	Head    string `yaml:"head,omitempty" json:"head,omitempty"` // horned | crowned | frilled | wyrm | hatchling
+	Head    string `yaml:"head,omitempty" json:"head,omitempty"` // horned | crowned | frilled | wyrm | hatchling | drake | serpent | gargoyle | hydra | crystal
 	Eyes    string `yaml:"eyes,omitempty" json:"eyes,omitempty"` // dots | arcs | pills | stars | halfmoons | hearts | wink | cat
 }
 

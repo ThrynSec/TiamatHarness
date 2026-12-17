@@ -10,7 +10,17 @@ export type AvatarPalette =
   | 'warm_pebble'
   | 'moss_olive';
 
-export type AvatarHead = 'horned' | 'crowned' | 'frilled' | 'wyrm' | 'hatchling';
+export type AvatarHead =
+  | 'horned'
+  | 'crowned'
+  | 'frilled'
+  | 'wyrm'
+  | 'hatchling'
+  | 'drake'
+  | 'serpent'
+  | 'gargoyle'
+  | 'hydra'
+  | 'crystal';
 
 export type AvatarEyes =
   | 'dots'

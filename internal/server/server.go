@@ -352,7 +352,7 @@ func (s *Server) sameOriginCORSMiddleware(next http.Handler) http.Handler {
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "ok",
-		"version": "0.3.0",
+		"version": "0.3.4",
 		"time":    time.Now().UTC(),
 	})
 }

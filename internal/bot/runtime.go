@@ -23,6 +23,7 @@ var (
 	}
 	AvatarHeads = []string{
 		"horned", "crowned", "frilled", "wyrm", "hatchling",
+		"drake", "serpent", "gargoyle", "hydra", "crystal",
 	}
 	AvatarEyes = []string{
 		"dots", "arcs", "pills", "stars", "halfmoons",
