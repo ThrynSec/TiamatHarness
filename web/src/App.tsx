@@ -6,6 +6,7 @@ import {
   ArrowUp,
   Bot,
   FolderOpen,
+  GitBranch,
   LogOut,
   MessageCircle,
   MessageSquare,
@@ -27,6 +28,7 @@ import { api } from './api';
 import type {
   AvatarState,
   BotSnapshot,
+  ExecutionMode,
   LiveToolEvent,
   Message,
   PendingApproval,
@@ -47,6 +49,7 @@ import { SettingsModal } from './components/SettingsModal';
 import { DiscordConnectModal } from './components/DiscordConnectModal';
 import { TeamEditorModal } from './components/TeamEditorModal';
 import { AuthGate } from './components/AuthGate';
+import { SwarmMonitorWindow } from './components/SwarmMonitorWindow';
 import {
   ELEMENTAL_FLOORS,
   ElementalFloorBackground,
@@ -66,6 +69,12 @@ declare global {
 }
 
 type SidebarTab = 'bots' | 'teams' | 'sessions';
+
+type LiveSegment =
+  | { kind: 'reasoning'; id: string; text: string }
+  | { kind: 'text'; id: string; text: string }
+  | { kind: 'tool'; tool: LiveToolEvent }
+  | { kind: 'handoff'; id: string; handoff: TeamHandoff };
 
 export default function App() {
   const qc = useQueryClient();
@@ -126,14 +135,13 @@ export default function App() {
   const [pendingWorkspaceDir, setPendingWorkspaceDir] = useState('');
   const [pickingFolder, setPickingFolder] = useState(false);
 
-  // Live SSE streaming state per active session
+  // Live SSE streaming state per active session (ordered chronologically!)
   const [avatarStates, setAvatarStates] = useState<Record<string, AvatarState>>({});
-  const [streamContent, setStreamContent] = useState('');
-  const [streamReasoning, setStreamReasoning] = useState('');
-  const [liveTools, setLiveTools] = useState<LiveToolEvent[]>([]);
+  const [liveSegments, setLiveSegments] = useState<LiveSegment[]>([]);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
   const [swarmUpdates, setSwarmUpdates] = useState<SwarmUpdate[]>([]);
   const [teamHandoffs, setTeamHandoffs] = useState<TeamHandoff[]>([]);
+  const [swarmWindowOpen, setSwarmWindowOpen] = useState(false);
   const [streamError, setStreamError] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
 
@@ -185,6 +193,12 @@ export default function App() {
   const activeSessionQuery = useQuery({
     queryKey: ['session', activeSessionId],
     queryFn: () => api.getSession(activeSessionId),
+    enabled: isAuthenticated && !!activeSessionId,
+  });
+
+  const sessionTracesQuery = useQuery({
+    queryKey: ['session-traces', activeSessionId],
+    queryFn: () => api.listSessionTraces(activeSessionId),
     enabled: isAuthenticated && !!activeSessionId,
   });
 
@@ -282,9 +296,7 @@ export default function App() {
   // Connect EventSource for active session
   useEffect(() => {
     if (!activeSessionId) return;
-    setStreamContent('');
-    setStreamReasoning('');
-    setLiveTools([]);
+    setLiveSegments([]);
     setPendingApprovals([]);
     setSwarmUpdates([]);
     setTeamHandoffs([]);
@@ -304,25 +316,41 @@ export default function App() {
 
     es.addEventListener('reasoning_delta', (e) => {
       const data = JSON.parse((e as MessageEvent).data) as { text: string };
-      setStreamReasoning((prev) => prev + data.text);
+      setLiveSegments((prev) => {
+        const last = prev[prev.length - 1];
+        if (last && last.kind === 'reasoning') {
+          return [...prev.slice(0, -1), { ...last, text: last.text + data.text }];
+        }
+        return [...prev, { kind: 'reasoning', id: `r-${Date.now()}-${prev.length}`, text: data.text }];
+      });
       setIsStreaming(true);
     });
 
     es.addEventListener('content_delta', (e) => {
       const data = JSON.parse((e as MessageEvent).data) as { text: string };
-      setStreamContent((prev) => prev + data.text);
+      setLiveSegments((prev) => {
+        const last = prev[prev.length - 1];
+        if (last && last.kind === 'text') {
+          return [...prev.slice(0, -1), { ...last, text: last.text + data.text }];
+        }
+        return [...prev, { kind: 'text', id: `t-${Date.now()}-${prev.length}`, text: data.text }];
+      });
       setIsStreaming(true);
     });
 
     es.addEventListener('tool_start', (e) => {
       const data = JSON.parse((e as MessageEvent).data) as { call_id: string; name: string; args: string };
-      setLiveTools((prev) => [...prev, { ...data, status: 'running' }]);
+      setLiveSegments((prev) => [...prev, { kind: 'tool', tool: { ...data, status: 'running' } }]);
     });
 
     es.addEventListener('tool_end', (e) => {
       const data = JSON.parse((e as MessageEvent).data) as LiveToolEvent;
-      setLiveTools((prev) =>
-        prev.map((t) => (t.call_id === data.call_id ? { ...t, result: data.result, status: data.status } : t))
+      setLiveSegments((prev) =>
+        prev.map((seg) =>
+          seg.kind === 'tool' && seg.tool.call_id === data.call_id
+            ? { kind: 'tool', tool: { ...seg.tool, result: data.result, status: data.status } }
+            : seg
+        )
       );
     });
 
@@ -333,6 +361,7 @@ export default function App() {
 
     es.addEventListener('swarm_update', (e) => {
       const data = JSON.parse((e as MessageEvent).data) as SwarmUpdate;
+      setSwarmWindowOpen(true);
       setSwarmUpdates((prev) => {
         const idx = prev.findIndex((x) => x.trace_id === data.trace_id);
         if (idx >= 0) {
@@ -347,15 +376,18 @@ export default function App() {
     es.addEventListener('team_handoff', (e) => {
       const data = JSON.parse((e as MessageEvent).data) as TeamHandoff;
       setTeamHandoffs((prev) => [...prev, data]);
+      setLiveSegments((prev) => [
+        ...prev,
+        { kind: 'handoff', id: `h-${Date.now()}-${prev.length}`, handoff: data },
+      ]);
     });
 
     es.addEventListener('message_saved', () => {
       setIsStreaming(false);
-      setStreamContent('');
-      setStreamReasoning('');
-      setLiveTools([]);
+      setLiveSegments([]);
       setPendingApprovals([]);
       qc.invalidateQueries({ queryKey: ['session', activeSessionId] });
+      qc.invalidateQueries({ queryKey: ['session-traces', activeSessionId] });
       qc.invalidateQueries({ queryKey: ['sessions'] });
     });
 
@@ -374,7 +406,7 @@ export default function App() {
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [activeSessionQuery.data?.messages, streamContent, streamReasoning, liveTools, pendingApprovals]);
+  }, [activeSessionQuery.data?.messages, liveSegments, pendingApprovals]);
 
   const handleCreateBot = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -467,13 +499,13 @@ export default function App() {
 
     setInput('');
     setStreamError('');
-    setStreamContent('');
-    setStreamReasoning('');
+    setLiveSegments([]);
     await api.sendMessage(sid, {
       content: text,
       provider: selectedProvider,
       model: selectedModel,
       reasoning_effort: effortLevel || undefined,
+      execution_mode: defaults.execution_mode || 'external_only',
     });
     await qc.invalidateQueries({ queryKey: ['session', sid] });
   };
@@ -485,6 +517,29 @@ export default function App() {
 
   const messages: Message[] = activeSessionQuery.data?.messages ?? [];
   const activeAvatarState = avatarStates[activeBot?.id || '__default__'] || 'idle';
+
+  // Map persisted tool outputs by tool_call_id so assistant tool calls render inline chronologically
+  const toolResultByCallId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of messages) {
+      if (m.role === 'tool' && m.tool_call_id) {
+        map.set(m.tool_call_id, m.content);
+      }
+    }
+    return map;
+  }, [messages]);
+
+  const persistedSwarmTraces = useMemo(
+    () => (sessionTracesQuery.data?.traces ?? []).filter((t) => t.kind === 'swarm_agent'),
+    [sessionTracesQuery.data?.traces]
+  );
+
+  const activeSwarmCount = useMemo(() => {
+    const ids = new Set<string>();
+    for (const t of persistedSwarmTraces) ids.add(t.id);
+    for (const s of swarmUpdates) ids.add(s.trace_id);
+    return ids.size;
+  }, [persistedSwarmTraces, swarmUpdates]);
 
   if (authQuery.isLoading) {
     return (
@@ -964,6 +1019,26 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-2">
+              {activeSessionId && (
+                <button
+                  type="button"
+                  onClick={() => setSwarmWindowOpen((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                    swarmWindowOpen
+                      ? 'border-[var(--ink)] bg-[var(--ink)] text-[var(--bg)]'
+                      : 'border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-subtle)]'
+                  }`}
+                  title="Toggle Swarm Monitor mini-window"
+                >
+                  <GitBranch className="h-3.5 w-3.5" />
+                  <span>Swarm</span>
+                  {activeSwarmCount > 0 && (
+                    <span className="rounded-full bg-amber-500/20 px-1.5 py-0.2 text-[10px] font-mono">
+                      {activeSwarmCount}
+                    </span>
+                  )}
+                </button>
+              )}
               {activeTeam && (
                 <button
                   type="button"
@@ -1052,42 +1127,70 @@ export default function App() {
 
               {messages
                 .filter((m) => m.role !== 'tool')
-                .map((m) => (
-                  <div
-                    key={m.id}
-                    className={m.role === 'user' ? 'flex justify-end' : 'flex items-start gap-3.5'}
-                  >
-                    {m.role === 'assistant' && (() => {
-                      const speaker = (m.author_name ? botById.get(m.author_name) : undefined) ?? activeBot;
-                      return (
-                        <ProceduralAvatar
-                          botId={m.author_name || speaker?.id || 'tiamat'}
-                          palette={speaker?.config.avatar?.palette}
-                          head={speaker?.config.avatar?.head}
-                          eyes={speaker?.config.avatar?.eyes}
-                          state="idle"
-                          size={32}
-                          className="mt-0.5"
-                        />
-                      );
-                    })()}
+                .map((m) => {
+                  let parsedToolCalls: { id: string; name: string; arguments: string }[] = [];
+                  if (m.role === 'assistant' && m.tool_calls_json) {
+                    try {
+                      parsedToolCalls = JSON.parse(m.tool_calls_json);
+                    } catch {
+                      // ignore malformed JSON
+                    }
+                  }
+                  return (
                     <div
-                      className={
-                        m.role === 'user'
-                          ? 'max-w-[80%] rounded-2xl bg-[var(--surface-subtle)] px-4 py-3 text-sm leading-relaxed'
-                          : 'min-w-0 flex-1'
-                      }
+                      key={m.id}
+                      className={m.role === 'user' ? 'flex justify-end' : 'flex items-start gap-3.5'}
                     >
-                      {m.role === 'assistant' && m.reasoning && <ReasoningCard reasoning={m.reasoning} />}
-                      <div className="tiamat-prose text-[15px]">
-                        <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
+                      {m.role === 'assistant' && (() => {
+                        const speaker = (m.author_name ? botById.get(m.author_name) : undefined) ?? activeBot;
+                        return (
+                          <ProceduralAvatar
+                            botId={m.author_name || speaker?.id || 'tiamat'}
+                            palette={speaker?.config.avatar?.palette}
+                            head={speaker?.config.avatar?.head}
+                            eyes={speaker?.config.avatar?.eyes}
+                            state="idle"
+                            size={32}
+                            className="mt-0.5"
+                          />
+                        );
+                      })()}
+                      <div
+                        className={
+                          m.role === 'user'
+                            ? 'max-w-[80%] rounded-2xl bg-[var(--surface-subtle)] px-4 py-3 text-sm leading-relaxed'
+                            : 'min-w-0 flex-1 space-y-2'
+                        }
+                      >
+                        {m.role === 'assistant' && m.reasoning && <ReasoningCard reasoning={m.reasoning} />}
+                        {m.content && (
+                          <div className="tiamat-prose text-[15px]">
+                            <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
+                          </div>
+                        )}
+                        {parsedToolCalls.length > 0 && (
+                          <div className="pt-1">
+                            {parsedToolCalls.map((tc) => (
+                              <ToolCallCard
+                                key={tc.id}
+                                tool={{
+                                  call_id: tc.id,
+                                  name: tc.name,
+                                  args: tc.arguments,
+                                  result: toolResultByCallId.get(tc.id),
+                                  status: toolResultByCallId.has(tc.id) ? 'ok' : 'running',
+                                }}
+                              />
+                            ))}
+                          </div>
+                        )}
                       </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
 
-              {/* Live Streaming Turn */}
-              {(isStreaming || streamContent || streamReasoning || liveTools.length > 0 || pendingApprovals.length > 0) && (
+              {/* Live Streaming Turn — Strictly Chronological Segments */}
+              {(isStreaming || liveSegments.length > 0 || pendingApprovals.length > 0) && (
                 <div className="flex items-start gap-3.5">
                   <ProceduralAvatar
                     botId={activeBot?.id || 'tiamat'}
@@ -1098,23 +1201,27 @@ export default function App() {
                     size={32}
                     className="mt-0.5"
                   />
-                  <div className="min-w-0 flex-1">
-                    {streamReasoning && <ReasoningCard reasoning={streamReasoning} streaming={isStreaming} />}
-                    {teamHandoffs.map((h, i) => (
-                      <TeamHandoffCard key={i} handoff={h} />
-                    ))}
+                  <div className="min-w-0 flex-1 space-y-2">
+                    {liveSegments.map((seg) => {
+                      switch (seg.kind) {
+                        case 'reasoning':
+                          return <ReasoningCard key={seg.id} reasoning={seg.text} streaming={isStreaming} />;
+                        case 'text':
+                          return (
+                            <div key={seg.id} className="tiamat-prose text-[15px]">
+                              <ReactMarkdown remarkPlugins={[remarkGfm]}>{seg.text}</ReactMarkdown>
+                            </div>
+                          );
+                        case 'tool':
+                          return <ToolCallCard key={seg.tool.call_id} tool={seg.tool} />;
+                        case 'handoff':
+                          return <TeamHandoffCard key={seg.id} handoff={seg.handoff} />;
+                      }
+                    })}
                     {swarmUpdates.length > 0 && <SwarmTreeCard items={swarmUpdates} />}
-                    {liveTools.map((t) => (
-                      <ToolCallCard key={t.call_id} tool={t} />
-                    ))}
                     {pendingApprovals.map((a) => (
                       <ApprovalGateCard key={a.approval_id} approval={a} onDecision={handleApproval} />
                     ))}
-                    {streamContent && (
-                      <div className="tiamat-prose text-[15px]">
-                        <ReactMarkdown remarkPlugins={[remarkGfm]}>{streamContent}</ReactMarkdown>
-                      </div>
-                    )}
                   </div>
                 </div>
               )}
@@ -1224,6 +1331,20 @@ export default function App() {
                       </span>
                     )}
                   </button>
+                  <select
+                    value={defaults.execution_mode || 'external_only'}
+                    onChange={async (e) => {
+                      await api.updateDefaults({ execution_mode: e.target.value as ExecutionMode });
+                      qc.invalidateQueries({ queryKey: ['providers'] });
+                    }}
+                    title="Tool & Python execution approval policy"
+                    className="rounded-full border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink)] focus:outline-none cursor-pointer"
+                  >
+                    <option value="prompt_each">Exec: Ask Each</option>
+                    <option value="external_only">Exec: External Only</option>
+                    <option value="yolo">Exec: YOLO</option>
+                    <option value="team_lead">Exec: Team Lead</option>
+                  </select>
                   <span className="inline-flex items-center gap-1 rounded-full bg-[var(--surface-subtle)] px-2.5 py-1 text-[11px]">
                     <Wrench className="h-3 w-3" />
                     {mcpToolsQuery.data?.tools.length ?? 0} tools
@@ -1242,6 +1363,15 @@ export default function App() {
           </div>
         </main>
       </div>
+
+      {/* Floating Swarm Monitor Mini-Window */}
+      <SwarmMonitorWindow
+        open={swarmWindowOpen && !!activeSessionId}
+        liveSwarm={swarmUpdates}
+        persistedTraces={persistedSwarmTraces}
+        handoffs={teamHandoffs}
+        onClose={() => setSwarmWindowOpen(false)}
+      />
 
       {/* Elemental Floor Easter Egg Toast */}
       {floorToast && (

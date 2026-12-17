@@ -73,6 +73,20 @@ func (s *Server) SetBots(bm *bot.Manager) {
 func (s *Server) SetMCP(mm *mcp.Manager) {
 	s.mcp = mm
 	if mm != nil {
+		mm.SetDefaultExecutionModeFunc(func() string {
+			return s.cfg.Defaults.ExecutionMode
+		})
+		mm.SetLeaderAuthorizer(func(ctx context.Context, sessionID, botID, toolName string, args json.RawMessage) (bool, bool, error) {
+			if s.teams == nil || sessionID == "" {
+				return false, false, nil
+			}
+			sess, err := s.store.GetSession(ctx, sessionID)
+			if err != nil || sess.Kind != "team" || sess.TeamID == "" {
+				return false, false, nil
+			}
+			approved, _, authErr := s.teams.AuthorizeToolCall(ctx, sess.TeamID, sessionID, botID, toolName, string(args))
+			return approved, true, authErr
+		})
 		mm.SetOnApprovalRequired(func(req mcp.ApprovalRequest) {
 			s.hub.Publish(req.SessionID, Event{
 				Type: "approval_required",
@@ -437,9 +451,11 @@ func (s *Server) handleDetectProviderModels(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) handleUpdateDefaults(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Provider string `json:"provider"`
-		Model    string `json:"model"`
-		Theme    string `json:"theme"`
+		Provider      string `json:"provider"`
+		Model         string `json:"model"`
+		Theme         string `json:"theme"`
+		AdminSeeAll   *bool  `json:"admin_see_all"`
+		ExecutionMode string `json:"execution_mode"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
@@ -462,6 +478,18 @@ func (s *Server) handleUpdateDefaults(w http.ResponseWriter, r *http.Request) {
 	if body.Theme == "light" || body.Theme == "dark" {
 		s.cfg.Defaults.Theme = body.Theme
 	}
+	if body.AdminSeeAll != nil {
+		caller, _ := currentUser(r.Context())
+		if !isAdminRole(caller.Role) {
+			writeError(w, http.StatusForbidden, "admin privileges required")
+			return
+		}
+		s.cfg.Defaults.AdminSeeAll = *body.AdminSeeAll
+	}
+	switch body.ExecutionMode {
+	case mcp.ExecModePromptEach, mcp.ExecModeExternalOnly, mcp.ExecModeYOLO, mcp.ExecModeTeamLead:
+		s.cfg.Defaults.ExecutionMode = body.ExecutionMode
+	}
 	if err := config.Save(s.cfg); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -478,7 +506,7 @@ func (s *Server) handleListBots(w http.ResponseWriter, r *http.Request) {
 	all := s.bots.List()
 	visible := make([]bot.BotSnapshot, 0, len(all))
 	for _, b := range all {
-		if canAccessBot(u, b) {
+		if s.canAccessBot(u, b) {
 			visible = append(visible, b)
 		}
 	}
@@ -518,7 +546,7 @@ func (s *Server) handleGetBot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snap := rt.Snapshot()
-	if u, ok := currentUser(r.Context()); ok && !canAccessBot(u, snap) {
+	if u, ok := currentUser(r.Context()); ok && !s.canAccessBot(u, snap) {
 		writeError(w, http.StatusForbidden, "access denied to private bot")
 		return
 	}
@@ -531,6 +559,12 @@ func (s *Server) handleUpdateBotFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := chi.URLParam(r, "id")
+	if existing, ok := s.bots.Get(id); ok {
+		if u, hasU := currentUser(r.Context()); hasU && !s.canAccessBot(u, existing.Snapshot()) {
+			writeError(w, http.StatusForbidden, "access denied to private bot")
+			return
+		}
+	}
 	filename := chi.URLParam(r, "filename")
 	var body struct {
 		Content string `json:"content"`
@@ -553,6 +587,12 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := chi.URLParam(r, "id")
+	if existing, ok := s.bots.Get(id); ok {
+		if u, hasU := currentUser(r.Context()); hasU && !s.canAccessBot(u, existing.Snapshot()) {
+			writeError(w, http.StatusForbidden, "access denied to private bot")
+			return
+		}
+	}
 	if s.discord != nil {
 		_ = s.discord.DisconnectBot(id)
 	}
@@ -723,7 +763,15 @@ func (s *Server) handleListTeams(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"teams": []any{}})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"teams": s.teams.List()})
+	u, _ := currentUser(r.Context())
+	all := s.teams.List()
+	visible := make([]team.TeamConfig, 0, len(all))
+	for _, t := range all {
+		if s.canAccessTeam(u, t) {
+			visible = append(visible, t)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"teams": visible})
 }
 
 func (s *Server) handleUpsertTeam(w http.ResponseWriter, r *http.Request) {
@@ -735,6 +783,18 @@ func (s *Server) handleUpsertTeam(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
+	}
+	u, hasU := currentUser(r.Context())
+	if existing, ok := s.teams.Get(cfg.ID); ok {
+		if hasU && !s.canAccessTeam(u, existing) {
+			writeError(w, http.StatusForbidden, "access denied to private team")
+			return
+		}
+		if cfg.OwnerID == "" {
+			cfg.OwnerID = existing.OwnerID
+		}
+	} else if hasU && cfg.OwnerID == "" {
+		cfg.OwnerID = u.ID
 	}
 	saved, err := s.teams.Upsert(cfg)
 	if err != nil {
@@ -750,6 +810,12 @@ func (s *Server) handleDeleteTeam(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := chi.URLParam(r, "id")
+	if existing, ok := s.teams.Get(id); ok {
+		if u, hasU := currentUser(r.Context()); hasU && !s.canAccessTeam(u, existing) {
+			writeError(w, http.StatusForbidden, "access denied to private team")
+			return
+		}
+	}
 	if err := s.teams.Delete(id); err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
@@ -832,7 +898,7 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	u, hasUser := currentUser(r.Context())
 	out := make([]store.Session, 0, len(sessions))
 	for _, sess := range sessions {
-		if !hasUser || u.Role == "superadmin" || sess.UserID == "" || sess.UserID == u.ID {
+		if !hasUser || s.canAccessSession(u, sess) {
 			out = append(out, sess)
 		}
 	}
@@ -941,6 +1007,10 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if u, ok := currentUser(r.Context()); ok && !s.canAccessSession(u, sess) {
+		writeError(w, http.StatusForbidden, "access denied to private session")
+		return
+	}
 	msgs, err := s.store.ListMessages(r.Context(), id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -957,7 +1027,7 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	err := s.store.DeleteSession(r.Context(), id)
+	sess, err := s.store.GetSession(r.Context(), id)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "session not found")
 		return
@@ -966,11 +1036,25 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if u, ok := currentUser(r.Context()); ok && !s.canAccessSession(u, sess) {
+		writeError(w, http.StatusForbidden, "access denied to private session")
+		return
+	}
+	if err := s.store.DeleteSession(r.Context(), id); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleListTraces(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	if sess, err := s.store.GetSession(r.Context(), id); err == nil {
+		if u, ok := currentUser(r.Context()); ok && !s.canAccessSession(u, sess) {
+			writeError(w, http.StatusForbidden, "access denied to private session")
+			return
+		}
+	}
 	traces, err := s.store.ListTraces(r.Context(), id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -989,6 +1073,7 @@ type postMessageRequest struct {
 	Model           string `json:"model,omitempty"`
 	System          string `json:"system,omitempty"`
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	ExecutionMode   string `json:"execution_mode,omitempty"`
 }
 
 func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
@@ -1000,6 +1085,10 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if u, ok := currentUser(r.Context()); ok && !s.canAccessSession(u, sess) {
+		writeError(w, http.StatusForbidden, "access denied to private session")
 		return
 	}
 
@@ -1085,8 +1174,13 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSessionStream(w http.ResponseWriter, r *http.Request) {
 	sessionID := chi.URLParam(r, "id")
-	if _, err := s.store.GetSession(r.Context(), sessionID); errors.Is(err, sql.ErrNoRows) {
+	sess, err := s.store.GetSession(r.Context(), sessionID)
+	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if u, ok := currentUser(r.Context()); ok && !s.canAccessSession(u, sess) {
+		writeError(w, http.StatusForbidden, "access denied to private session")
 		return
 	}
 
@@ -1127,6 +1221,9 @@ func (s *Server) handleSessionStream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMessageRequest) {
+	if req.ExecutionMode != "" {
+		ctx = mcp.WithExecutionMode(ctx, req.ExecutionMode)
+	}
 	if sess.Kind == "team" && sess.TeamID != "" && s.teams != nil {
 		if _, err := s.teams.RunTurn(ctx, sess, req.Content); err != nil {
 			s.hub.Publish(sess.ID, Event{Type: "error", Data: map[string]any{"error": err.Error()}})

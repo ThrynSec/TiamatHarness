@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -167,6 +168,54 @@ func (h *Harness) RegisterBuiltinTools(mm *mcp.Manager) {
 		}
 		return h.UpgradeHeartbeat(botID, in.Mode, in.Name, in.Schedule, in.JitterMinutes, in.Prompt, in.Content)
 	})
+
+	mm.RegisterBuiltin(provider.ToolDefinition{
+		Name:        "run_python",
+		Description: "Execute a Python snippet inside the session's active workspace directory (subject to the user's Execution Mode policy).",
+		Parameters: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"code": {"type": "string", "description": "Python code to execute"}
+			},
+			"required": ["code"]
+		}`),
+	}, false, func(ctx context.Context, botID, sessionID string, args json.RawMessage) (string, error) {
+		var in struct {
+			Code string `json:"code"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return "", err
+		}
+		return h.RunPython(ctx, botID, sessionID, in.Code)
+	})
+}
+
+// RunPython executes a Python script inside the session's active workspace directory with a 30s timeout.
+func (h *Harness) RunPython(ctx context.Context, botID, sessionID, code string) (string, error) {
+	if strings.TrimSpace(code) == "" {
+		return "", fmt.Errorf("code is required")
+	}
+	workDir := h.sessionWorkspaceRoot(ctx, botID, sessionID)
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		return "", err
+	}
+	pyBin := "python"
+	if _, err := exec.LookPath(pyBin); err != nil {
+		pyBin = "python3"
+		if _, err2 := exec.LookPath(pyBin); err2 != nil {
+			return "", fmt.Errorf("python interpreter not found in PATH")
+		}
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, pyBin, "-c", code)
+	cmd.Dir = workDir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return string(out), fmt.Errorf("python exited with error: %w\n%s", err, string(out))
+	}
+	return string(out), nil
 }
 
 var heartbeatCronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)

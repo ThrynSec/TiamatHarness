@@ -38,6 +38,31 @@ type ApprovalRequest struct {
 	DecisionCh chan bool       `json:"-"`
 }
 
+// Execution mode constants for tool / Python authorization.
+const (
+	ExecModePromptEach   = "prompt_each"   // Request user approval on every tool / Python call
+	ExecModeExternalOnly = "external_only" // Request approval only when contacting external resources
+	ExecModeYOLO         = "yolo"          // Run fully independently with zero approval prompts
+	ExecModeTeamLead     = "team_lead"     // Authorize via Team Leader bot (in teams), else ask user
+)
+
+type ctxExecModeKey struct{}
+
+func WithExecutionMode(ctx context.Context, mode string) context.Context {
+	return context.WithValue(ctx, ctxExecModeKey{}, mode)
+}
+
+func ExecutionModeFromCtx(ctx context.Context) string {
+	if v, ok := ctx.Value(ctxExecModeKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
+// LeaderAuthorizerFunc lets a Team Leader bot authorize a tool call in team_lead mode.
+// Returns (approved, handled, err). If handled == false (not a team session), falls back to user prompt.
+type LeaderAuthorizerFunc func(ctx context.Context, sessionID, botID, toolName string, args json.RawMessage) (bool, bool, error)
+
 // BuiltinHandler handles an in-process built-in tool call.
 type BuiltinHandler func(ctx context.Context, botID, sessionID string, args json.RawMessage) (string, error)
 
@@ -70,12 +95,14 @@ type ServerStatus struct {
 // Manager coordinates MCP servers (stdio, Streamable HTTP/SSE, in-process), built-in tools,
 // per-bot allowlists, and Human-in-the-Loop (HITL) approval gates.
 type Manager struct {
-	mu                 sync.RWMutex
-	servers            map[string]*managedServer
-	builtins           map[string]*builtinTool
-	pendingApprovals   map[string]*ApprovalRequest
-	botAllowlistFn     func(botID string) []string
-	onApprovalRequired func(req ApprovalRequest)
+	mu                     sync.RWMutex
+	servers                map[string]*managedServer
+	builtins               map[string]*builtinTool
+	pendingApprovals       map[string]*ApprovalRequest
+	botAllowlistFn         func(botID string) []string
+	onApprovalRequired     func(req ApprovalRequest)
+	defaultExecutionModeFn func() string
+	leaderAuthorizer       LeaderAuthorizerFunc
 }
 
 func NewManager() *Manager {
@@ -95,6 +122,18 @@ func (m *Manager) SetBotAllowlistFunc(fn func(botID string) []string) {
 func (m *Manager) SetOnApprovalRequired(fn func(req ApprovalRequest)) {
 	m.mu.Lock()
 	m.onApprovalRequired = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) SetDefaultExecutionModeFunc(fn func() string) {
+	m.mu.Lock()
+	m.defaultExecutionModeFn = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) SetLeaderAuthorizer(fn LeaderAuthorizerFunc) {
+	m.mu.Lock()
+	m.leaderAuthorizer = fn
 	m.mu.Unlock()
 }
 
@@ -327,17 +366,80 @@ func matchesAllowlist(namespacedTool string, allowlist []string) bool {
 	return false
 }
 
-// Execute invokes a built-in or namespaced MCP tool, enforcing allowlists and HITL approval gates.
+func (m *Manager) effectiveExecutionMode(ctx context.Context) string {
+	if mode := ExecutionModeFromCtx(ctx); mode != "" {
+		return mode
+	}
+	m.mu.RLock()
+	fn := m.defaultExecutionModeFn
+	m.mu.RUnlock()
+	if fn != nil {
+		if mode := fn(); mode != "" {
+			return mode
+		}
+	}
+	return ExecModeExternalOnly
+}
+
+func pythonTouchesExternal(args json.RawMessage) bool {
+	lower := strings.ToLower(string(args))
+	indicators := []string{"http://", "https://", "requests", "urllib", "httpx", "aiohttp", "socket", "ftplib", "smtplib", "websocket"}
+	for _, ind := range indicators {
+		if strings.Contains(lower, ind) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) enforceExecutionPolicy(ctx context.Context, botID, sessionID, toolName string, explicitlyRequiresApproval, isExternal bool, args json.RawMessage) error {
+	mode := m.effectiveExecutionMode(ctx)
+	switch mode {
+	case ExecModeYOLO:
+		return nil
+	case ExecModeTeamLead:
+		m.mu.RLock()
+		authFn := m.leaderAuthorizer
+		m.mu.RUnlock()
+		if authFn != nil {
+			approved, handled, err := authFn(ctx, sessionID, botID, toolName, args)
+			if err != nil {
+				return err
+			}
+			if handled {
+				if !approved {
+					return ErrApprovalDenied
+				}
+				return nil
+			}
+		}
+		// Outside a team session, fall back to user approval.
+		return m.waitForApproval(ctx, botID, sessionID, toolName, args)
+	case ExecModePromptEach:
+		return m.waitForApproval(ctx, botID, sessionID, toolName, args)
+	case ExecModeExternalOnly:
+		if explicitlyRequiresApproval || isExternal {
+			return m.waitForApproval(ctx, botID, sessionID, toolName, args)
+		}
+		return nil
+	default:
+		if explicitlyRequiresApproval {
+			return m.waitForApproval(ctx, botID, sessionID, toolName, args)
+		}
+		return nil
+	}
+}
+
+// Execute invokes a built-in or namespaced MCP tool, enforcing allowlists and execution approval policies.
 func (m *Manager) Execute(ctx context.Context, botID, sessionID, toolName string, args json.RawMessage) (string, error) {
 	// 1. Check built-in tools first.
 	m.mu.RLock()
 	bt, isBuiltin := m.builtins[toolName]
 	m.mu.RUnlock()
 	if isBuiltin {
-		if bt.requiresApproval {
-			if err := m.waitForApproval(ctx, botID, sessionID, toolName, args); err != nil {
-				return "", err
-			}
+		isExt := toolName == "run_python" && pythonTouchesExternal(args)
+		if err := m.enforceExecutionPolicy(ctx, botID, sessionID, toolName, bt.requiresApproval, isExt, args); err != nil {
+			return "", err
 		}
 		return bt.handler(ctx, botID, sessionID, args)
 	}
@@ -361,11 +463,12 @@ func (m *Manager) Execute(ctx context.Context, botID, sessionID, toolName string
 		}
 	}
 
-	// 3. Enforce HITL approval gate if configured.
-	if ms.requiresApproval["*"] || ms.requiresApproval[rawToolName] || ms.requiresApproval[toolName] {
-		if err := m.waitForApproval(ctx, botID, sessionID, toolName, args); err != nil {
-			return "", err
-		}
+	// 3. Enforce execution approval policy (prompt_each / external_only / yolo / team_lead).
+	explicitApproval := ms.requiresApproval["*"] || ms.requiresApproval[rawToolName] || ms.requiresApproval[toolName]
+	tr := strings.ToLower(ms.cfg.Transport)
+	isExternal := tr == "http" || tr == "streamable_http" || tr == "sse"
+	if err := m.enforceExecutionPolicy(ctx, botID, sessionID, toolName, explicitApproval, isExternal, args); err != nil {
+		return "", err
 	}
 
 	// 4. Execute against the MCP server (with one auto-restart retry for stdio servers).

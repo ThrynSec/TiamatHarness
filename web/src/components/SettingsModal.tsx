@@ -1,12 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, KeyRound, Loader2, RefreshCw, Shield, Trash2, UserPlus, Users, X } from 'lucide-react';
 import { api } from '../api';
-import type { ProviderConfig, User } from '../types';
+import type { AppDefaults, ExecutionMode, ProviderConfig, User } from '../types';
 
 interface SettingsModalProps {
   open: boolean;
   providers: ProviderConfig[];
-  defaults: { provider: string; model: string; theme: string };
+  defaults: AppDefaults;
   currentUser?: User | null;
   onClose: () => void;
   onChanged: () => void;
@@ -210,6 +210,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         {section === 'users' && canManageUsers ? (
           <div className="flex-1 overflow-y-auto p-6 space-y-6">
+            {/* Opt-in Admin Privacy Override (OFF by default) */}
+            <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 max-w-2xl flex items-center justify-between gap-4">
+              <div>
+                <div className="text-xs font-semibold">Admin Cross-User Visibility (Opt-In)</div>
+                <p className="text-[11px] text-[var(--ink-muted)] mt-0.5">
+                  Deactivated by default. When enabled, admin accounts can view other users&apos; private bots, teams, and sessions.
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs font-medium shrink-0 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(defaults.admin_see_all)}
+                  onChange={async (e) => {
+                    await api.updateDefaults({ admin_see_all: e.target.checked });
+                    onChanged();
+                  }}
+                />
+                <span>{defaults.admin_see_all ? 'Enabled' : 'Disabled'}</span>
+              </label>
+            </div>
+
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
@@ -336,27 +357,44 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         ) : (
         <>
 
-        {/* Default Model Bar */}
+        {/* Default Model & Execution Mode Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--surface)]/60 px-6 py-3">
-          <div className="text-xs font-medium text-[var(--ink-muted)]">Default Model</div>
-          {configuredModels.length > 0 ? (
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-medium text-[var(--ink-muted)]">Default Model</span>
+            {configuredModels.length > 0 ? (
+              <select
+                value={defaults.provider && defaults.model ? `${defaults.provider}::${defaults.model}` : ''}
+                onChange={(e) => handleDefaultModelChange(e.target.value)}
+                className="min-w-[220px] rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] focus:outline-none"
+              >
+                {!defaults.provider && <option value="">Select a default model…</option>}
+                {configuredModels.map((m) => (
+                  <option key={`${m.provider}::${m.model}`} value={`${m.provider}::${m.model}`}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span className="text-xs text-[var(--ink-muted)]">No models detected yet</span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-medium text-[var(--ink-muted)]">Execution Mode</span>
             <select
-              value={defaults.provider && defaults.model ? `${defaults.provider}::${defaults.model}` : ''}
-              onChange={(e) => handleDefaultModelChange(e.target.value)}
-              className="min-w-[260px] rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] focus:outline-none"
+              value={defaults.execution_mode || 'external_only'}
+              onChange={async (e) => {
+                await api.updateDefaults({ execution_mode: e.target.value as ExecutionMode });
+                onChanged();
+              }}
+              className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] focus:outline-none cursor-pointer"
             >
-              {!defaults.provider && <option value="">Select a default model…</option>}
-              {configuredModels.map((m) => (
-                <option key={`${m.provider}::${m.model}`} value={`${m.provider}::${m.model}`}>
-                  {m.label}
-                </option>
-              ))}
+              <option value="prompt_each">Ask User on Every Tool / Python Call</option>
+              <option value="external_only">Ask Only for External Resources</option>
+              <option value="yolo">YOLO Mode (Fully Independent)</option>
+              <option value="team_lead">Team Lead Authorization (In Teams)</option>
             </select>
-          ) : (
-            <span className="text-xs text-[var(--ink-muted)]">
-              No models detected yet — configure a provider below.
-            </span>
-          )}
+          </div>
         </div>
 
         {/* Split Body */}

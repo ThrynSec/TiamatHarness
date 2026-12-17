@@ -120,9 +120,22 @@ export interface TeamHandoff {
   brief: string;
 }
 
+export type ExecutionMode = 'prompt_each' | 'external_only' | 'yolo' | 'team_lead';
+
+export interface AppDefaults {
+  provider: string;
+  model: string;
+  theme: string;
+  admin_see_all?: boolean;
+  execution_mode?: ExecutionMode;
+}
+
 export interface TeamConfig {
   id: string;
   name: string;
+  owner_id?: string;
+  visibility?: 'private' | 'public' | 'shared' | string;
+  shared_with?: string[];
   mode: 'leader' | 'leaderless';
   leader_bot_id?: string;
   member_bot_ids: string[];

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Crown, Trash2, Users, X } from 'lucide-react';
+import { Check, Crown, Globe, Lock, Trash2, Users, X } from 'lucide-react';
 import { api } from '../api';
-import type { BotSnapshot, TeamConfig } from '../types';
+import type { BotSnapshot, TeamConfig, User } from '../types';
 import { ProceduralAvatar } from './ProceduralAvatar';
 
 interface TeamEditorModalProps {
@@ -26,6 +26,9 @@ export const TeamEditorModal: React.FC<TeamEditorModalProps> = ({
   const [memberIds, setMemberIds] = useState<string[]>([]);
   const [leaderId, setLeaderId] = useState<string>('');
   const [maxTurns, setMaxTurns] = useState(12);
+  const [visibility, setVisibility] = useState<'private' | 'public' | 'shared'>('private');
+  const [sharedWith, setSharedWith] = useState<string[]>([]);
+  const [allUsers, setAllUsers] = useState<User[]>([]);
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState('');
@@ -34,12 +37,18 @@ export const TeamEditorModal: React.FC<TeamEditorModalProps> = ({
     if (!open) return;
     setError('');
     setConfirmDelete(false);
+    api
+      .listUsers()
+      .then((res) => setAllUsers(res.users ?? []))
+      .catch(() => {});
     if (team) {
       setName(team.name);
       setMode(team.mode || 'leader');
       setMemberIds(team.member_bot_ids ?? []);
       setLeaderId(team.leader_bot_id || team.member_bot_ids?.[0] || '');
       setMaxTurns(team.max_turns || 12);
+      setVisibility((team.visibility as 'private' | 'public' | 'shared') || 'private');
+      setSharedWith(team.shared_with ?? []);
     } else {
       const initialMembers = bots.slice(0, Math.min(2, bots.length)).map((b) => b.id);
       setName('');
@@ -47,6 +56,8 @@ export const TeamEditorModal: React.FC<TeamEditorModalProps> = ({
       setMemberIds(initialMembers);
       setLeaderId(initialMembers[0] || '');
       setMaxTurns(12);
+      setVisibility('private');
+      setSharedWith([]);
     }
   }, [open, team, bots]);
 
@@ -82,6 +93,9 @@ export const TeamEditorModal: React.FC<TeamEditorModalProps> = ({
       await api.upsertTeam({
         id: teamId,
         name: name.trim() || teamId,
+        owner_id: team?.owner_id,
+        visibility,
+        shared_with: visibility === 'shared' ? sharedWith : [],
         mode,
         leader_bot_id: effectiveLeader || undefined,
         member_bot_ids: memberIds,
@@ -267,6 +281,66 @@ export const TeamEditorModal: React.FC<TeamEditorModalProps> = ({
               />
             </div>
           )}
+
+          {/* Team Visibility & Sharing */}
+          <div className="space-y-2 pt-2 border-t border-[var(--border)]">
+            <label className="text-xs font-medium text-[var(--ink-muted)]">Visibility &amp; Sharing</label>
+            <div className="grid grid-cols-3 gap-1.5 text-xs">
+              {(
+                [
+                  { id: 'private', label: 'Private', icon: Lock },
+                  { id: 'public', label: 'Public', icon: Globe },
+                  { id: 'shared', label: 'Shared', icon: Users },
+                ] as const
+              ).map(({ id, label, icon: Icon }) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setVisibility(id)}
+                  className={`flex items-center justify-center gap-1.5 rounded-xl border py-1.5 font-medium transition-colors cursor-pointer ${
+                    visibility === id
+                      ? 'border-[var(--ink)] bg-[var(--surface)] text-[var(--ink)]'
+                      : 'border-[var(--border)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  {label}
+                </button>
+              ))}
+            </div>
+            {visibility === 'shared' && (
+              <div className="space-y-1 pt-1">
+                {allUsers.length === 0 ? (
+                  <p className="text-[11px] text-[var(--ink-muted)]">
+                    Create users in Settings → Users to share this team.
+                  </p>
+                ) : (
+                  allUsers.map((u) => {
+                    const checked = sharedWith.includes(u.id) || sharedWith.includes(u.username);
+                    return (
+                      <label
+                        key={u.id}
+                        className="flex items-center gap-2 rounded-lg px-2 py-1 text-xs hover:bg-[var(--surface-subtle)] cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => {
+                            setSharedWith((prev) =>
+                              checked
+                                ? prev.filter((x) => x !== u.id && x !== u.username)
+                                : [...prev, u.id]
+                            );
+                          }}
+                        />
+                        <span className="truncate">{u.username}</span>
+                      </label>
+                    );
+                  })
+                )}
+              </div>
+            )}
+          </div>
 
           {error && (
             <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-600 dark:text-rose-300">

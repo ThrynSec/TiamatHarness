@@ -15,6 +15,7 @@ import (
 
 	"tiamat-harness/internal/bot"
 	"tiamat-harness/internal/store"
+	"tiamat-harness/internal/team"
 )
 
 const sessionCookieName = "tiamat_session"
@@ -248,12 +249,20 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func canAccessBot(u store.User, snap bot.BotSnapshot) bool {
-	if u.Role == "superadmin" {
+func (s *Server) adminCanSeeAll(u store.User) bool {
+	return isAdminRole(u.Role) && s.cfg.Defaults.AdminSeeAll
+}
+
+func (s *Server) canAccessBot(u store.User, snap bot.BotSnapshot) bool {
+	if s.adminCanSeeAll(u) {
 		return true
 	}
 	cfg := snap.Config
-	if cfg.OwnerID == u.ID || cfg.OwnerID == u.Username {
+	owner := cfg.OwnerID
+	if owner == "" {
+		owner = "superadmin"
+	}
+	if owner == u.ID || owner == u.Username {
 		return true
 	}
 	switch strings.ToLower(cfg.Visibility) {
@@ -267,4 +276,39 @@ func canAccessBot(u store.User, snap bot.BotSnapshot) bool {
 		}
 	}
 	return false
+}
+
+func (s *Server) canAccessTeam(u store.User, t team.TeamConfig) bool {
+	if s.adminCanSeeAll(u) {
+		return true
+	}
+	owner := t.OwnerID
+	if owner == "" {
+		owner = "superadmin"
+	}
+	if owner == u.ID || owner == u.Username {
+		return true
+	}
+	switch strings.ToLower(t.Visibility) {
+	case "public":
+		return true
+	case "shared":
+		for _, target := range t.SharedWith {
+			if target == u.ID || strings.EqualFold(target, u.Username) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) canAccessSession(u store.User, sess store.Session) bool {
+	if s.adminCanSeeAll(u) {
+		return true
+	}
+	owner := sess.UserID
+	if owner == "" {
+		owner = "superadmin"
+	}
+	return owner == u.ID || owner == u.Username
 }
