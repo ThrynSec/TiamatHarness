@@ -1,4 +1,4 @@
-import type { AppDefaults, AuthMeResponse, BotDiscordStatus, BotSnapshot, ExecutionMode, Message, ProviderConfig, Session, TeamConfig, User } from './types';
+import type { AppDefaults, Attachment, AuthMeResponse, BotDiscordStatus, BotSnapshot, ExecutionMode, Message, ProviderConfig, Session, TeamConfig, User } from './types';
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -116,6 +116,19 @@ export const api = {
   pickFolder: () => req<{ path: string; canceled: boolean }>('/api/dialog/pick-folder', { method: 'POST' }),
   deleteSession: (id: string) =>
     req<void>(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  uploadAttachment: async (sessionId: string, file: File): Promise<Attachment> => {
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/attachments`, {
+      method: 'POST',
+      body: fd,
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: res.statusText }));
+      throw new Error(err.error || `HTTP ${res.status}`);
+    }
+    return res.json();
+  },
   sendMessage: (
     sessionId: string,
     body: {
@@ -124,6 +137,7 @@ export const api = {
       model?: string;
       reasoning_effort?: string;
       execution_mode?: ExecutionMode;
+      attachments?: Attachment[];
     }
   ) =>
     req<{ message: Message }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {

@@ -67,6 +67,15 @@ export interface Session {
   updated_at: string;
 }
 
+export interface Attachment {
+  id: string;
+  name: string;
+  mime_type: string;
+  size: number;
+  kind: 'image' | 'text' | 'binary';
+  url: string;
+}
+
 export interface Message {
   id: string;
   session_id: string;
@@ -76,6 +85,7 @@ export interface Message {
   reasoning?: string;
   tool_calls_json?: string;
   tool_call_id?: string;
+  attachments_json?: string;
   created_at: string;
 }
 

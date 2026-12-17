@@ -116,14 +116,34 @@ func (c *AnthropicClient) StreamChat(ctx context.Context, req ChatRequest) (<-ch
 			blocks := make([]map[string]any, 0, len(m.Parts))
 			for _, p := range m.Parts {
 				if p.Type == "image_url" && p.ImageURL != "" {
-					blocks = append(blocks, map[string]any{
-						"type": "image",
-						"source": map[string]any{
-							"type": "url",
-							"url":  p.ImageURL,
-						},
-					})
-				} else {
+					if strings.HasPrefix(p.ImageURL, "data:") {
+						// Parse data:<media_type>;base64,<data> for Anthropic native base64 vision
+						rest := strings.TrimPrefix(p.ImageURL, "data:")
+						meta, b64Data, ok := strings.Cut(rest, ",")
+						mediaType := p.MimeType
+						if mediaType == "" {
+							mediaType = strings.TrimSuffix(meta, ";base64")
+						}
+						if ok && b64Data != "" {
+							blocks = append(blocks, map[string]any{
+								"type": "image",
+								"source": map[string]any{
+									"type":       "base64",
+									"media_type": mediaType,
+									"data":       b64Data,
+								},
+							})
+						}
+					} else {
+						blocks = append(blocks, map[string]any{
+							"type": "image",
+							"source": map[string]any{
+								"type": "url",
+								"url":  p.ImageURL,
+							},
+						})
+					}
+				} else if p.Text != "" {
 					blocks = append(blocks, map[string]any{"type": "text", "text": p.Text})
 				}
 			}

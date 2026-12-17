@@ -46,15 +46,16 @@ type AuthSession struct {
 }
 
 type Message struct {
-	ID            string    `json:"id"`
-	SessionID     string    `json:"session_id"`
-	Role          string    `json:"role"` // 'user' | 'assistant' | 'tool' | 'system'
-	AuthorName    string    `json:"author_name,omitempty"`
-	Content       string    `json:"content"`
-	Reasoning     string    `json:"reasoning,omitempty"`
-	ToolCallsJSON string    `json:"tool_calls_json,omitempty"`
-	ToolCallID    string    `json:"tool_call_id,omitempty"`
-	CreatedAt     time.Time `json:"created_at"`
+	ID              string    `json:"id"`
+	SessionID       string    `json:"session_id"`
+	Role            string    `json:"role"` // 'user' | 'assistant' | 'tool' | 'system'
+	AuthorName      string    `json:"author_name,omitempty"`
+	Content         string    `json:"content"`
+	Reasoning       string    `json:"reasoning,omitempty"`
+	ToolCallsJSON   string    `json:"tool_calls_json,omitempty"`
+	ToolCallID      string    `json:"tool_call_id,omitempty"`
+	AttachmentsJSON string    `json:"attachments_json,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 type Trace struct {
@@ -114,6 +115,7 @@ CREATE TABLE IF NOT EXISTS messages (
     reasoning TEXT,
     tool_calls_json TEXT,
     tool_call_id TEXT,
+    attachments_json TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -198,6 +200,7 @@ func Open(path string) (*Store, error) {
 	// Safe idempotent migrations for existing databases.
 	_, _ = db.Exec(`ALTER TABLE sessions ADD COLUMN workspace_dir TEXT;`)
 	_, _ = db.Exec(`ALTER TABLE sessions ADD COLUMN user_id TEXT;`)
+	_, _ = db.Exec(`ALTER TABLE messages ADD COLUMN attachments_json TEXT;`)
 
 	return &Store{db: db}, nil
 }
@@ -323,10 +326,10 @@ func (s *Store) AppendMessage(ctx context.Context, msg Message) (Message, error)
 		msg.CreatedAt = time.Now().UTC()
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO messages (id, session_id, role, author_name, content, reasoning, tool_calls_json, tool_call_id, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO messages (id, session_id, role, author_name, content, reasoning, tool_calls_json, tool_call_id, attachments_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, msg.ID, msg.SessionID, msg.Role, nullStr(msg.AuthorName), msg.Content,
-		nullStr(msg.Reasoning), nullStr(msg.ToolCallsJSON), nullStr(msg.ToolCallID), msg.CreatedAt)
+		nullStr(msg.Reasoning), nullStr(msg.ToolCallsJSON), nullStr(msg.ToolCallID), nullStr(msg.AttachmentsJSON), msg.CreatedAt)
 	if err != nil {
 		return Message{}, fmt.Errorf("insert message: %w", err)
 	}
@@ -337,7 +340,8 @@ func (s *Store) AppendMessage(ctx context.Context, msg Message) (Message, error)
 func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, session_id, role, COALESCE(author_name,''), COALESCE(content,''),
-		       COALESCE(reasoning,''), COALESCE(tool_calls_json,''), COALESCE(tool_call_id,''), created_at
+		       COALESCE(reasoning,''), COALESCE(tool_calls_json,''), COALESCE(tool_call_id,''),
+		       COALESCE(attachments_json,''), created_at
 		FROM messages
 		WHERE session_id = ?
 		ORDER BY created_at ASC, rowid ASC
@@ -351,7 +355,7 @@ func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, 
 	for rows.Next() {
 		var m Message
 		if err := rows.Scan(&m.ID, &m.SessionID, &m.Role, &m.AuthorName, &m.Content,
-			&m.Reasoning, &m.ToolCallsJSON, &m.ToolCallID, &m.CreatedAt); err != nil {
+			&m.Reasoning, &m.ToolCallsJSON, &m.ToolCallID, &m.AttachmentsJSON, &m.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, m)

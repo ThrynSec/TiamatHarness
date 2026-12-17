@@ -236,6 +236,8 @@ func (s *Server) buildRouter() chi.Router {
 			r.Patch("/sessions/{id}/workspace", s.handleUpdateSessionWorkspace)
 			r.Delete("/sessions/{id}", s.handleDeleteSession)
 			r.Get("/sessions/{id}/traces", s.handleListTraces)
+			r.Post("/sessions/{id}/attachments", s.handleUploadAttachment)
+			r.Get("/sessions/{id}/attachments/{attID}", s.handleGetAttachment)
 			r.Post("/sessions/{id}/messages", s.handlePostMessage)
 			r.Get("/sessions/{id}/stream", s.handleSessionStream)
 		})
@@ -313,8 +315,9 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 
 func maxBodyMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Body != nil {
-			r.Body = http.MaxBytesReader(w, r.Body, 2<<20) // 2 MiB max request body
+		// Attachment uploads enforce their own 10 MiB multipart limit; all other JSON endpoints are capped at 2 MiB.
+		if r.Body != nil && !(r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/attachments")) {
+			r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -347,7 +350,7 @@ func (s *Server) sameOriginCORSMiddleware(next http.Handler) http.Handler {
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "ok",
-		"version": "0.2.1",
+		"version": "0.3.0",
 		"time":    time.Now().UTC(),
 	})
 }
@@ -1279,13 +1282,14 @@ func (s *Server) handleListTraces(w http.ResponseWriter, r *http.Request) {
 }
 
 type postMessageRequest struct {
-	Content         string `json:"content"`
-	AuthorName      string `json:"author_name,omitempty"`
-	Provider        string `json:"provider,omitempty"`
-	Model           string `json:"model,omitempty"`
-	System          string `json:"system,omitempty"`
-	ReasoningEffort string `json:"reasoning_effort,omitempty"`
-	ExecutionMode   string `json:"execution_mode,omitempty"`
+	Content         string       `json:"content"`
+	AuthorName      string       `json:"author_name,omitempty"`
+	Provider        string       `json:"provider,omitempty"`
+	Model           string       `json:"model,omitempty"`
+	System          string       `json:"system,omitempty"`
+	ReasoningEffort string       `json:"reasoning_effort,omitempty"`
+	ExecutionMode   string       `json:"execution_mode,omitempty"`
+	Attachments     []Attachment `json:"attachments,omitempty"`
 }
 
 func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
@@ -1308,8 +1312,8 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	if strings.TrimSpace(req.Content) == "" {
-		writeError(w, http.StatusBadRequest, "content is required")
+	if strings.TrimSpace(req.Content) == "" && len(req.Attachments) == 0 {
+		writeError(w, http.StatusBadRequest, "content or attachments required")
 		return
 	}
 	// V-01: Reject per-request yolo escalation from non-admins.
@@ -1321,11 +1325,22 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var attJSON string
+	if len(req.Attachments) > 0 {
+		if len(req.Attachments) > 5 {
+			req.Attachments = req.Attachments[:5]
+		}
+		if b, err := json.Marshal(req.Attachments); err == nil {
+			attJSON = string(b)
+		}
+	}
+
 	userMsg, err := s.store.AppendMessage(r.Context(), store.Message{
-		SessionID:  sessionID,
-		Role:       "user",
-		AuthorName: req.AuthorName,
-		Content:    req.Content,
+		SessionID:       sessionID,
+		Role:            "user",
+		AuthorName:      req.AuthorName,
+		Content:         req.Content,
+		AttachmentsJSON: attJSON,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -1334,6 +1349,9 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 
 	if sess.Title == "" || sess.Title == "New Session" {
 		title := strings.TrimSpace(req.Content)
+		if title == "" && len(req.Attachments) > 0 {
+			title = req.Attachments[0].Name
+		}
 		if len(title) > 60 {
 			title = title[:60] + "..."
 		}
@@ -1521,16 +1539,7 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 
 		chatMsgs := make([]provider.Message, 0, len(history))
 		for _, m := range history {
-			pm := provider.Message{
-				Role:       m.Role,
-				Content:    m.Content,
-				ToolCallID: m.ToolCallID,
-				Name:       m.AuthorName,
-			}
-			if m.ToolCallsJSON != "" {
-				_ = json.Unmarshal([]byte(m.ToolCallsJSON), &pm.ToolCalls)
-			}
-			chatMsgs = append(chatMsgs, pm)
+			chatMsgs = append(chatMsgs, s.buildProviderMessage(sess.ID, m))
 		}
 
 		if s.harness != nil {

@@ -5,6 +5,7 @@ import remarkGfm from 'remark-gfm';
 import {
   ArrowUp,
   Bot,
+  FileText,
   FolderOpen,
   GitBranch,
   LogOut,
@@ -14,6 +15,7 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  Paperclip,
   Plus,
   Settings,
   SlidersHorizontal,
@@ -26,6 +28,7 @@ import {
 } from 'lucide-react';
 import { api } from './api';
 import type {
+  Attachment,
   AvatarState,
   BotSnapshot,
   ExecutionMode,
@@ -134,6 +137,10 @@ export default function App() {
   });
   const [pendingWorkspaceDir, setPendingWorkspaceDir] = useState('');
   const [pickingFolder, setPickingFolder] = useState(false);
+  const [pendingFiles, setPendingFiles] = useState<{ id: string; file: File; previewUrl?: string }[]>([]);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [dragOverComposer, setDragOverComposer] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Live SSE streaming state per active session (ordered chronologically!)
   const [avatarStates, setAvatarStates] = useState<Record<string, AvatarState>>({});
@@ -475,10 +482,35 @@ export default function App() {
     }
   };
 
+  const addPendingFiles = (files: FileList | File[]) => {
+    const incoming = Array.from(files).slice(0, 5 - pendingFiles.length);
+    if (incoming.length === 0) return;
+    const mapped = incoming.map((file) => ({
+      id: `${file.name}-${file.size}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      file,
+      previewUrl: file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined,
+    }));
+    setPendingFiles((prev) => [...prev, ...mapped]);
+  };
+
+  const removePendingFile = (id: string) => {
+    setPendingFiles((prev) => {
+      const target = prev.find((f) => f.id === id);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((f) => f.id !== id);
+    });
+  };
+
+  const formatFileSize = (bytes: number) => {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  };
+
   const handleSend = async (e?: React.FormEvent) => {
     e?.preventDefault();
     const text = input.trim();
-    if (!text) return;
+    if (!text && pendingFiles.length === 0) return;
     if (!selectedProvider || !selectedModel) {
       setSettingsOpen(true);
       return;
@@ -489,12 +521,31 @@ export default function App() {
       const sess = await api.createSession({
         bot_id: selectedBotId || undefined,
         kind: 'bot_chat',
-        title: text.slice(0, 50),
+        title: (text || pendingFiles[0]?.file.name || 'New Session').slice(0, 50),
         workspace_dir: pendingWorkspaceDir || undefined,
       });
       sid = sess.id;
       setActiveSessionId(sid);
       await qc.invalidateQueries({ queryKey: ['sessions'] });
+    }
+
+    let uploaded: Attachment[] = [];
+    if (pendingFiles.length > 0) {
+      setUploadingFiles(true);
+      try {
+        for (const pf of pendingFiles) {
+          const att = await api.uploadAttachment(sid, pf.file);
+          uploaded.push(att);
+          if (pf.previewUrl) URL.revokeObjectURL(pf.previewUrl);
+        }
+        setPendingFiles([]);
+      } catch (err) {
+        setStreamError(err instanceof Error ? err.message : 'File upload failed');
+        setUploadingFiles(false);
+        return;
+      } finally {
+        setUploadingFiles(false);
+      }
     }
 
     setInput('');
@@ -506,6 +557,7 @@ export default function App() {
       model: selectedModel,
       reasoning_effort: effortLevel || undefined,
       execution_mode: defaults.execution_mode || 'external_only',
+      attachments: uploaded.length > 0 ? uploaded : undefined,
     });
     await qc.invalidateQueries({ queryKey: ['session', sid] });
   };
@@ -1136,6 +1188,14 @@ export default function App() {
                       // ignore malformed JSON
                     }
                   }
+                  let parsedAttachments: Attachment[] = [];
+                  if (m.attachments_json) {
+                    try {
+                      parsedAttachments = JSON.parse(m.attachments_json);
+                    } catch {
+                      // ignore malformed JSON
+                    }
+                  }
                   return (
                     <div
                       key={m.id}
@@ -1163,6 +1223,40 @@ export default function App() {
                         }
                       >
                         {m.role === 'assistant' && m.reasoning && <ReasoningCard reasoning={m.reasoning} />}
+                        {parsedAttachments.length > 0 && (
+                          <div className="mb-2 flex flex-wrap gap-2">
+                            {parsedAttachments.map((att) =>
+                              att.kind === 'image' ? (
+                                <a
+                                  key={att.id}
+                                  href={att.url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="block overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]"
+                                >
+                                  <img
+                                    src={att.url}
+                                    alt={att.name}
+                                    className="max-h-44 max-w-[220px] object-cover"
+                                  />
+                                </a>
+                              ) : (
+                                <a
+                                  key={att.id}
+                                  href={att.url}
+                                  download={att.name}
+                                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs hover:bg-[var(--surface-subtle)]"
+                                >
+                                  <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
+                                  <span className="max-w-[160px] truncate font-medium">{att.name}</span>
+                                  <span className="font-mono text-[10px] text-[var(--ink-muted)]">
+                                    {formatFileSize(att.size)}
+                                  </span>
+                                </a>
+                              )
+                            )}
+                          </div>
+                        )}
                         {m.content && (
                           <div className="tiamat-prose text-[15px]">
                             <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
@@ -1240,12 +1334,84 @@ export default function App() {
           <div className="px-4 pb-5 pt-2">
             <form
               onSubmit={handleSend}
-              className="mx-auto max-w-3xl rounded-3xl border border-[var(--border)] bg-[var(--surface)] shadow-sm transition-shadow focus-within:shadow-md"
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragOverComposer(true);
+              }}
+              onDragLeave={() => setDragOverComposer(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragOverComposer(false);
+                if (e.dataTransfer.files?.length) {
+                  addPendingFiles(e.dataTransfer.files);
+                }
+              }}
+              className={`mx-auto max-w-3xl rounded-3xl border bg-[var(--surface)] shadow-sm transition-all focus-within:shadow-md ${
+                dragOverComposer ? 'border-[var(--ink)] ring-2 ring-[var(--ink)]/20' : 'border-[var(--border)]'
+              }`}
             >
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files?.length) {
+                    addPendingFiles(e.target.files);
+                    e.target.value = '';
+                  }
+                }}
+              />
+              {pendingFiles.length > 0 && (
+                <div className="flex flex-wrap gap-2 px-4 pt-3">
+                  {pendingFiles.map((pf) => (
+                    <div
+                      key={pf.id}
+                      className="flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-1.5 text-xs"
+                    >
+                      {pf.previewUrl ? (
+                        <img
+                          src={pf.previewUrl}
+                          alt={pf.file.name}
+                          className="h-7 w-7 rounded-md object-cover"
+                        />
+                      ) : (
+                        <FileText className="h-4 w-4 shrink-0 text-[var(--ink-muted)]" />
+                      )}
+                      <div className="max-w-[140px]">
+                        <div className="truncate text-[11px] font-medium">{pf.file.name}</div>
+                        <div className="font-mono text-[10px] text-[var(--ink-muted)]">
+                          {formatFileSize(pf.file.size)}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => removePendingFile(pf.id)}
+                        className="rounded-full p-0.5 text-[var(--ink-muted)] hover:bg-[var(--border)] hover:text-[var(--ink)] cursor-pointer"
+                        title="Remove attachment"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
               <textarea
                 rows={2}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
+                onPaste={(e) => {
+                  const files: File[] = [];
+                  for (const item of Array.from(e.clipboardData.items ?? [])) {
+                    if (item.kind === 'file') {
+                      const f = item.getAsFile();
+                      if (f) files.push(f);
+                    }
+                  }
+                  if (files.length > 0) {
+                    addPendingFiles(files);
+                  }
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
@@ -1256,13 +1422,23 @@ export default function App() {
                   modelOptions.length === 0
                     ? 'Configure an API provider in Settings to begin…'
                     : activeBot
-                    ? `Message ${activeBot.config.name}…`
-                    : 'Ask Tiamat anything…'
+                    ? `Message ${activeBot.config.name}… (drop or paste files)`
+                    : 'Ask Tiamat anything… (drop or paste files)'
                 }
                 className="w-full resize-none bg-transparent px-5 pt-4 pb-2 text-sm text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:outline-none"
               />
               <div className="flex items-center justify-between px-4 pb-3 pt-1">
                 <div className="flex items-center gap-2 text-xs text-[var(--ink-muted)] flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={pendingFiles.length >= 5 || uploadingFiles}
+                    title="Attach files or images (max 5, 10 MiB each)"
+                    className="inline-flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink)] disabled:opacity-40 cursor-pointer"
+                  >
+                    <Paperclip className="h-3 w-3" />
+                    <span>{pendingFiles.length > 0 ? `${pendingFiles.length}/5` : 'Attach'}</span>
+                  </button>
                   <select
                     value={effortLevel}
                     onChange={(e) => {
@@ -1352,7 +1528,7 @@ export default function App() {
                 </div>
                 <button
                   type="submit"
-                  disabled={!input.trim() || modelOptions.length === 0}
+                  disabled={(!input.trim() && pendingFiles.length === 0) || modelOptions.length === 0 || uploadingFiles}
                   className="flex h-8 w-8 items-center justify-center rounded-full bg-[var(--ink)] text-[var(--bg)] hover:opacity-90 disabled:opacity-30 transition-opacity cursor-pointer"
                   aria-label="Send message"
                 >
