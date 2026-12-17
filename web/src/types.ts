@@ -124,3 +124,18 @@ export interface TeamConfig {
   member_bot_ids: string[];
   max_turns?: number;
 }
+
+export interface BotDiscordStatus {
+  bot_id: string;
+  enabled: boolean;
+  connected: boolean;
+  muted: boolean;
+  has_token: boolean;
+  token_env?: string;
+  admin_user_ids: string[];
+  channel_ids: string[];
+  debounce_ms: number;
+  jitter_minutes: number;
+  max_unsolicited_per_day: number;
+  last_error?: string;
+}

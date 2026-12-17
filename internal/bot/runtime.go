@@ -92,19 +92,15 @@ func (b *BotRuntime) Snapshot() BotSnapshot {
 	}
 }
 
-// CompileSystemPrompt assembles SOUL.md, SKILLS.md, MEMORY.md, and runtime context.
+// CompileSystemPrompt assembles the 100% STATIC prefix (SOUL.md, SKILLS.md, static rules)
+// for maximum LLM prompt-cache hit rates. Volatile per-turn data (timestamp, live MEMORY.md)
+// is emitted separately by CompileDynamicContext and attached to the latest user turn.
 func (b *BotRuntime) CompileSystemPrompt(opts PromptOptions) string {
 	b.mu.RLock()
 	cfg := b.Config
 	soul := strings.TrimSpace(b.Soul)
 	skills := strings.TrimSpace(b.Skills)
-	memory := strings.TrimSpace(b.Memory)
 	b.mu.RUnlock()
-
-	now := opts.Now
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
 
 	var sb strings.Builder
 	if soul != "" {
@@ -121,14 +117,7 @@ func (b *BotRuntime) CompileSystemPrompt(opts PromptOptions) string {
 		sb.WriteString("\n\n")
 	}
 
-	if memory != "" {
-		sb.WriteString("# Long-Term Memory\n")
-		sb.WriteString(memory)
-		sb.WriteString("\n\n")
-	}
-
-	sb.WriteString("# Runtime Context\n")
-	sb.WriteString(fmt.Sprintf("- Current Time (UTC): %s\n", now.Format(time.RFC3339)))
+	sb.WriteString("# Rules & Capabilities\n")
 	if opts.Channel != "" {
 		sb.WriteString(fmt.Sprintf("- Channel: %s\n", opts.Channel))
 	}
@@ -136,10 +125,12 @@ func (b *BotRuntime) CompileSystemPrompt(opts PromptOptions) string {
 		sb.WriteString("- Formatting: Keep responses natural, concise, and Discord-friendly. Avoid overly long essays unless asked.\n")
 	}
 	if len(opts.ActiveTools) > 0 {
-		sb.WriteString(fmt.Sprintf("- Available Tools: %s\n", strings.Join(opts.ActiveTools, ", ")))
+		sortedTools := append([]string(nil), opts.ActiveTools...)
+		sort.Strings(sortedTools)
+		sb.WriteString(fmt.Sprintf("- Available Tools: %s\n", strings.Join(sortedTools, ", ")))
 		hasSkillUpgrade := false
 		hasHbUpgrade := false
-		for _, t := range opts.ActiveTools {
+		for _, t := range sortedTools {
 			if t == "upgrade_skills" {
 				hasSkillUpgrade = true
 			}
@@ -157,6 +148,30 @@ func (b *BotRuntime) CompileSystemPrompt(opts PromptOptions) string {
 		sb.WriteString("\n")
 	}
 	return strings.TrimSpace(sb.String())
+}
+
+// CompileDynamicContext returns volatile per-turn context (current UTC timestamp + live MEMORY.md)
+// meant to be appended to the latest user turn so the system prompt + conversation prefix remain cacheable.
+func (b *BotRuntime) CompileDynamicContext(opts PromptOptions) string {
+	b.mu.RLock()
+	memory := strings.TrimSpace(b.Memory)
+	b.mu.RUnlock()
+
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	var sb strings.Builder
+	sb.WriteString("<runtime_context>\n")
+	sb.WriteString(fmt.Sprintf("Current Time (UTC): %s\n", now.Format(time.RFC3339)))
+	if memory != "" {
+		sb.WriteString("\nLong-Term Memory:\n")
+		sb.WriteString(memory)
+		sb.WriteString("\n")
+	}
+	sb.WriteString("</runtime_context>")
+	return sb.String()
 }
 
 // AppendMemory safely appends a curated fact to MEMORY.md on disk and in memory.

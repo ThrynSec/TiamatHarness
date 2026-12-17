@@ -14,8 +14,10 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"gopkg.in/yaml.v3"
 
 	"tiamat-harness/internal/bot"
+	"tiamat-harness/internal/channel/discord"
 	"tiamat-harness/internal/config"
 	"tiamat-harness/internal/harness"
 	"tiamat-harness/internal/mcp"
@@ -33,6 +35,7 @@ type Server struct {
 	mcp       *mcp.Manager
 	teams     *team.Engine
 	harness   *harness.Harness
+	discord   *discord.Manager
 	hub       *Hub
 	frontend  fs.FS
 	router    chi.Router
@@ -92,6 +95,10 @@ func (s *Server) SetTeams(te *team.Engine) {
 
 func (s *Server) SetHarness(h *harness.Harness) {
 	s.harness = h
+}
+
+func (s *Server) SetDiscord(dm *discord.Manager) {
+	s.discord = dm
 }
 
 func (s *Server) SetFrontend(dist fs.FS) {
@@ -156,6 +163,9 @@ func (s *Server) buildRouter() chi.Router {
 		r.Get("/bots/{id}", s.handleGetBot)
 		r.Put("/bots/{id}/files/{filename}", s.handleUpdateBotFile)
 		r.Delete("/bots/{id}", s.handleDeleteBot)
+		r.Get("/bots/{id}/discord", s.handleGetBotDiscord)
+		r.Put("/bots/{id}/discord", s.handleUpdateBotDiscord)
+		r.Post("/bots/{id}/discord/mute", s.handleMuteBotDiscord)
 
 		// MCP & HITL Approvals
 		r.Get("/mcp/servers", s.handleListMCPServers)
@@ -491,11 +501,128 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := chi.URLParam(r, "id")
+	if s.discord != nil {
+		_ = s.discord.DisconnectBot(id)
+	}
 	if err := s.bots.DeleteBot(id); err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleGetBotDiscord(w http.ResponseWriter, r *http.Request) {
+	if s.discord == nil {
+		writeError(w, http.StatusServiceUnavailable, "discord manager not initialized")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	st, err := s.discord.Status(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleUpdateBotDiscord(w http.ResponseWriter, r *http.Request) {
+	if s.bots == nil || s.discord == nil {
+		writeError(w, http.StatusServiceUnavailable, "discord manager not initialized")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	rt, ok := s.bots.Get(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "bot not found")
+		return
+	}
+
+	var body struct {
+		Enabled              bool     `json:"enabled"`
+		Token                string   `json:"token"`
+		ClearToken           bool     `json:"clear_token"`
+		AdminUserIDs         []string `json:"admin_user_ids"`
+		ChannelIDs           []string `json:"channel_ids"`
+		DebounceMs           int      `json:"debounce_ms"`
+		JitterMinutes        int      `json:"jitter_minutes"`
+		MaxUnsolicitedPerDay int      `json:"max_unsolicited_per_day"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	cfg := rt.Snapshot().Config
+	cfg.Discord.Enabled = body.Enabled
+	if body.ClearToken {
+		cfg.Discord.Token = ""
+		cfg.Discord.Enabled = false
+	} else if strings.TrimSpace(body.Token) != "" {
+		cfg.Discord.Token = strings.TrimSpace(body.Token)
+	}
+	if body.AdminUserIDs != nil {
+		cfg.Discord.AdminUserIDs = body.AdminUserIDs
+	}
+	if body.ChannelIDs != nil {
+		cfg.Discord.ChannelIDs = body.ChannelIDs
+	}
+	if body.DebounceMs > 0 {
+		cfg.Discord.DebounceMs = body.DebounceMs
+	}
+	if body.JitterMinutes >= 0 {
+		cfg.Discord.JitterMinutes = body.JitterMinutes
+	}
+	if body.MaxUnsolicitedPerDay > 0 {
+		cfg.Discord.MaxUnsolicitedPerDay = body.MaxUnsolicitedPerDay
+	}
+
+	yamlBytes, err := yaml.Marshal(cfg)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if _, err := s.bots.UpdateFile(id, "bot.yaml", string(yamlBytes)); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if cfg.Discord.Enabled {
+		if err := s.discord.ConnectBot(id); err != nil {
+			st, _ := s.discord.Status(id)
+			writeJSON(w, http.StatusBadGateway, map[string]any{
+				"error":  err.Error(),
+				"status": st,
+			})
+			return
+		}
+	} else {
+		_ = s.discord.DisconnectBot(id)
+	}
+
+	st, _ := s.discord.Status(id)
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleMuteBotDiscord(w http.ResponseWriter, r *http.Request) {
+	if s.discord == nil {
+		writeError(w, http.StatusServiceUnavailable, "discord manager not initialized")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	var body struct {
+		Muted bool `json:"muted"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	s.discord.SetMuted(id, body.Muted)
+	st, err := s.discord.Status(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (s *Server) handleListMCPServers(w http.ResponseWriter, r *http.Request) {
@@ -912,8 +1039,10 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 		tools = s.mcp.ListTools(botID)
 	}
 
+	var activeBotRT *bot.BotRuntime
 	if s.bots != nil && botID != "" {
 		if rt, ok := s.bots.Get(botID); ok {
+			activeBotRT = rt
 			snap := rt.Snapshot()
 			if provReq == "" {
 				provReq = snap.Config.Provider
@@ -925,6 +1054,7 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 			for _, t := range tools {
 				toolNames = append(toolNames, t.Name)
 			}
+			// Cache-aligned static system prompt (no live timestamps or volatile memory).
 			compiled := rt.CompileSystemPrompt(bot.PromptOptions{
 				Channel:           sess.Kind,
 				ActiveTools:       toolNames,
@@ -965,11 +1095,21 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 		}
 
 		if s.harness != nil {
+			// 1. Batched rolling tool-output pruning (keeps last 2 tool outputs intact, prunes in batches of 6).
+			chatMsgs, _ = s.harness.PruneToolOutputs(chatMsgs, 2, 6)
+
+			// 2. Context compaction when usage exceeds 75% of model context window.
 			ctxWindow := 128000
 			if mc, ok := s.cfg.FindModel(provName, modelID); ok && mc.ContextWindow > 0 {
 				ctxWindow = mc.ContextWindow
 			}
 			chatMsgs, _ = s.harness.CompactMessages(chatMsgs, ctxWindow, 8)
+		}
+
+		// 3. Cache-aligned dynamic context: attach volatile timestamp & live MEMORY.md to the latest user turn.
+		if activeBotRT != nil {
+			dynCtx := activeBotRT.CompileDynamicContext(bot.PromptOptions{Channel: sess.Kind})
+			chatMsgs = harness.AttachDynamicContext(chatMsgs, dynCtx)
 		}
 
 		emitAvatar("thinking")
@@ -1091,11 +1231,21 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 
 		// Execute requested tool calls and continue the loop.
 		if s.harness != nil {
+			// 1. Batched rolling tool-output pruning (keeps last 2 tool outputs intact, prunes in batches of 6).
+			chatMsgs, _ = s.harness.PruneToolOutputs(chatMsgs, 2, 6)
+
+			// 2. Context compaction when usage exceeds 75% of model context window.
 			ctxWindow := 128000
 			if mc, ok := s.cfg.FindModel(provName, modelID); ok && mc.ContextWindow > 0 {
 				ctxWindow = mc.ContextWindow
 			}
 			chatMsgs, _ = s.harness.CompactMessages(chatMsgs, ctxWindow, 8)
+		}
+
+		// 3. Cache-aligned dynamic context: attach volatile timestamp & live MEMORY.md to the latest user turn.
+		if activeBotRT != nil {
+			dynCtx := activeBotRT.CompileDynamicContext(bot.PromptOptions{Channel: sess.Kind})
+			chatMsgs = harness.AttachDynamicContext(chatMsgs, dynCtx)
 		}
 
 		emitAvatar("thinking")

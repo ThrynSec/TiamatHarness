@@ -84,4 +84,69 @@ func TestHarnessCompactionConsolidationForkLedgerAndSandbox(t *testing.T) {
 	if err != nil || len(ledger) != 1 || ledger[0].PromptTokens != 100 {
 		t.Fatalf("unexpected ledger: %+v (err=%v)", ledger, err)
 	}
+
+	// 6. Self-upgrade SKILLS.md & HEARTBEAT.md
+	if _, err := h.UpgradeSkills("bot-1", "append", "Go Testing", "Always run go test ./... before shipping."); err != nil {
+		t.Fatalf("UpgradeSkills: %v", err)
+	}
+	rt, _ := bm.Get("bot-1")
+	if !strings.Contains(rt.Snapshot().Skills, "## Go Testing") {
+		t.Fatalf("expected upgraded SKILLS.md, got: %s", rt.Snapshot().Skills)
+	}
+
+	if _, err := h.UpgradeHeartbeat("bot-1", "add", "Morning Pulse", "0 9 * * *", 5, "Summarize tasks.", ""); err != nil {
+		t.Fatalf("UpgradeHeartbeat: %v", err)
+	}
+	if !strings.Contains(rt.Snapshot().Heartbeat, "## Morning Pulse") || !strings.Contains(rt.Snapshot().Heartbeat, "0 9 * * *") {
+		t.Fatalf("expected upgraded HEARTBEAT.md, got: %s", rt.Snapshot().Heartbeat)
+	}
+	if _, err := h.UpgradeHeartbeat("bot-1", "add", "Bad Cron", "not-a-cron", 0, "nope", ""); err == nil {
+		t.Fatal("expected invalid cron schedule to be rejected")
+	}
+
+	// 7. Batched Rolling Tool-Output Pruning & Dynamic Context attachment
+	bigOutput := strings.Repeat("log line data\n", 40) // > 200 chars
+	var toolConv []provider.Message
+	toolConv = append(toolConv, provider.Message{Role: "user", Content: "Start debugging"})
+	for i := 0; i < 7; i++ {
+		toolConv = append(toolConv,
+			provider.Message{Role: "tool", Content: bigOutput},
+			provider.Message{Role: "assistant", Content: "Assistant summary"},
+		)
+	}
+	// With 7 tool outputs (keep=2, batch=6), eligible = 5 < 6 -> 0 pruned (preserves prefix cache!)
+	p7, count7 := h.PruneToolOutputs(toolConv, 2, 6)
+	if count7 != 0 || p7[1].Content != bigOutput {
+		t.Fatalf("expected 0 pruned before batch threshold, got %d", count7)
+	}
+
+	// Add 8th tool output -> eligible = 6 == batch -> prunes first 6 in one batch, keeps last 2 intact!
+	toolConv = append(toolConv,
+		provider.Message{Role: "tool", Content: bigOutput},
+		provider.Message{Role: "assistant", Content: "Assistant summary 8"},
+	)
+	p8, count8 := h.PruneToolOutputs(toolConv, 2, 6)
+	if count8 != 6 {
+		t.Fatalf("expected 6 pruned at batch boundary, got %d", count8)
+	}
+	if !strings.Contains(p8[1].Content, "Tool output pruned") {
+		t.Fatalf("expected earliest tool output to be pruned, got: %q", p8[1].Content)
+	}
+	// Last 2 tool outputs must remain raw & intact, and assistant messages untouched
+	if p8[len(p8)-2].Content != bigOutput || p8[len(p8)-4].Content != bigOutput {
+		t.Fatalf("expected last 2 tool outputs to remain intact")
+	}
+	if p8[2].Content != "Assistant summary" {
+		t.Fatalf("expected assistant messages to remain untouched")
+	}
+
+	// AttachDynamicContext appends only to the latest user message without mutating original slice
+	withDyn := AttachDynamicContext([]provider.Message{
+		{Role: "user", Content: "First"},
+		{Role: "assistant", Content: "Reply"},
+		{Role: "user", Content: "Second"},
+	}, "<runtime_context>now</runtime_context>")
+	if strings.Contains(withDyn[0].Content, "runtime_context") || !strings.Contains(withDyn[2].Content, "runtime_context") {
+		t.Fatalf("expected dynamic context attached only to latest user turn, got: %+v", withDyn)
+	}
 }

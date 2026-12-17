@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"tiamat-harness/internal/bot"
+	"tiamat-harness/internal/channel/discord"
 	"tiamat-harness/internal/config"
 	"tiamat-harness/internal/harness"
 	"tiamat-harness/internal/heartbeat"
@@ -35,6 +36,7 @@ type Runtime struct {
 	store    *store.Store
 	bots     *bot.Manager
 	mcp      *mcp.Manager
+	discord  *discord.Manager
 	hbRunner *heartbeat.Runner
 }
 
@@ -94,6 +96,10 @@ func Start(opts Options) (*Runtime, error) {
 	h.RegisterBuiltinTools(mcpMgr)
 	srv.SetHarness(h)
 
+	discordMgr := discord.NewManager(botMgr, st, prov)
+	srv.SetDiscord(discordMgr)
+	go discordMgr.ConnectEnabledBots()
+
 	if distFS, err := web.DistFS(); err == nil {
 		srv.SetFrontend(distFS)
 	} else {
@@ -149,6 +155,7 @@ func Start(opts Options) (*Runtime, error) {
 		store:    st,
 		bots:     botMgr,
 		mcp:      mcpMgr,
+		discord:  discordMgr,
 		hbRunner: hbRunner,
 	}, nil
 }
@@ -160,6 +167,9 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 	}
 	err := r.httpSrv.Shutdown(ctx)
 	r.hbRunner.Stop()
+	if r.discord != nil {
+		_ = r.discord.Close()
+	}
 	_ = r.mcp.Close()
 	_ = r.bots.Close()
 	_ = r.store.Close()

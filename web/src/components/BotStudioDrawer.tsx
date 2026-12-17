@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Save, Trash2, X } from 'lucide-react';
+import { MessageCircle, Save, Trash2, X } from 'lucide-react';
 import { api } from '../api';
 import type { AvatarEyes, AvatarHead, AvatarPalette, AvatarState, BotSnapshot } from '../types';
 import { EYE_SHAPES, HEAD_SHAPES, PALETTE_HEX, ProceduralAvatar } from './ProceduralAvatar';
@@ -12,6 +12,7 @@ interface BotStudioDrawerProps {
   onClose: () => void;
   onUpdated: (updated: BotSnapshot) => void;
   onDeleted?: (botId: string) => void;
+  onOpenDiscord?: (bot: BotSnapshot) => void;
 }
 
 function serializeBotYaml(bot: BotSnapshot): string {
@@ -39,6 +40,7 @@ export const BotStudioDrawer: React.FC<BotStudioDrawerProps> = ({
   onClose,
   onUpdated,
   onDeleted,
+  onOpenDiscord,
 }) => {
   const [activeFile, setActiveFile] = useState<BrainFile>('SOUL.md');
   const [draft, setDraft] = useState('');
@@ -117,6 +119,17 @@ export const BotStudioDrawer: React.FC<BotStudioDrawerProps> = ({
             </div>
           </div>
           <div className="flex items-center gap-2">
+            {onOpenDiscord && (
+              <button
+                type="button"
+                onClick={() => onOpenDiscord(bot)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/35 bg-indigo-500/10 px-2.5 py-1.5 text-xs font-medium text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/20 cursor-pointer"
+                title="Connect this bot to Discord"
+              >
+                <MessageCircle className="h-3.5 w-3.5" />
+                {bot.config.discord?.enabled ? 'Discord' : 'Connect Discord'}
+              </button>
+            )}
             {confirmDelete ? (
               <div className="flex items-center gap-1.5">
                 <button

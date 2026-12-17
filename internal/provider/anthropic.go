@@ -30,15 +30,25 @@ func NewAnthropicClient(baseURL, apiKey string, customHeaders map[string]string)
 	}
 }
 
+type anthropicCacheControl struct {
+	Type string `json:"type"`
+}
+
+type anthropicSystemBlock struct {
+	Type         string                 `json:"type"`
+	Text         string                 `json:"text"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
+}
+
 type anthropicRequest struct {
-	Model       string             `json:"model"`
-	MaxTokens   int                `json:"max_tokens"`
-	System      string             `json:"system,omitempty"`
-	Messages    []anthropicMessage `json:"messages"`
-	Tools       []anthropicTool    `json:"tools,omitempty"`
-	Temperature *float64           `json:"temperature,omitempty"`
-	Thinking    *anthropicThinking `json:"thinking,omitempty"`
-	Stream      bool               `json:"stream"`
+	Model       string                 `json:"model"`
+	MaxTokens   int                    `json:"max_tokens"`
+	System      []anthropicSystemBlock `json:"system,omitempty"`
+	Messages    []anthropicMessage     `json:"messages"`
+	Tools       []anthropicTool        `json:"tools,omitempty"`
+	Temperature *float64               `json:"temperature,omitempty"`
+	Thinking    *anthropicThinking     `json:"thinking,omitempty"`
+	Stream      bool                   `json:"stream"`
 }
 
 type anthropicThinking struct {
@@ -52,9 +62,10 @@ type anthropicMessage struct {
 }
 
 type anthropicTool struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	InputSchema json.RawMessage `json:"input_schema"`
+	Name         string                 `json:"name"`
+	Description  string                 `json:"description,omitempty"`
+	InputSchema  json.RawMessage        `json:"input_schema"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
 }
 
 func (c *AnthropicClient) StreamChat(ctx context.Context, req ChatRequest) (<-chan StreamChunk, error) {
@@ -123,22 +134,37 @@ func (c *AnthropicClient) StreamChat(ctx context.Context, req ChatRequest) (<-ch
 	}
 
 	var tools []anthropicTool
-	for _, t := range req.Tools {
+	for i, t := range req.Tools {
 		schema := t.Parameters
 		if len(schema) == 0 {
 			schema = json.RawMessage(`{"type":"object","properties":{}}`)
 		}
-		tools = append(tools, anthropicTool{
+		at := anthropicTool{
 			Name:        t.Name,
 			Description: t.Description,
 			InputSchema: schema,
-		})
+		}
+		if i == len(req.Tools)-1 {
+			at.CacheControl = &anthropicCacheControl{Type: "ephemeral"}
+		}
+		tools = append(tools, at)
+	}
+
+	var sysBlocks []anthropicSystemBlock
+	if req.System != "" {
+		sysBlocks = []anthropicSystemBlock{
+			{
+				Type:         "text",
+				Text:         req.System,
+				CacheControl: &anthropicCacheControl{Type: "ephemeral"},
+			},
+		}
 	}
 
 	payload := anthropicRequest{
 		Model:       req.Model,
 		MaxTokens:   maxTokens,
-		System:      req.System,
+		System:      sysBlocks,
 		Messages:    msgs,
 		Tools:       tools,
 		Temperature: req.Temperature,

@@ -303,6 +303,80 @@ func EstimateTokens(msgs []provider.Message) int {
 	return chars / 4
 }
 
+// PruneToolOutputs implements Batched Rolling Tool-Output Pruning to minimize token bloat
+// while preserving LLM prompt-cache prefix hits across turns.
+//
+//   - keepRecentTools: number of most-recent tool outputs to keep in full (default 2).
+//   - batchInterval: number of tool outputs accumulated before advancing the pruning boundary (default 6).
+//
+// Between batch boundaries, the pruned prefix remains byte-for-byte identical so providers
+// serve cached input tokens; once a full batch accumulates, older tool outputs are swapped
+// for compact stubs while leaving all assistant and user messages untouched.
+func (h *Harness) PruneToolOutputs(msgs []provider.Message, keepRecentTools, batchInterval int) ([]provider.Message, int) {
+	if keepRecentTools <= 0 {
+		keepRecentTools = 2
+	}
+	if batchInterval <= 0 {
+		batchInterval = 6
+	}
+
+	var toolIndices []int
+	for i, m := range msgs {
+		if m.Role == "tool" {
+			toolIndices = append(toolIndices, i)
+		}
+	}
+
+	eligible := len(toolIndices) - keepRecentTools
+	if eligible < batchInterval {
+		return msgs, 0
+	}
+
+	// Quantize the pruning boundary to multiples of batchInterval so the prefix stays stable across turns.
+	pruneCount := (eligible / batchInterval) * batchInterval
+	if pruneCount <= 0 {
+		return msgs, 0
+	}
+
+	out := make([]provider.Message, len(msgs))
+	copy(out, msgs)
+
+	pruned := 0
+	for k := 0; k < pruneCount; k++ {
+		idx := toolIndices[k]
+		raw := out[idx].Content
+		if len(raw) <= 200 {
+			continue
+		}
+		lines := strings.Count(raw, "\n") + 1
+		out[idx].Content = fmt.Sprintf(
+			"[Tool output pruned to optimize tokens — original: %d chars, %d lines. Key facts remain in subsequent assistant messages.]",
+			len(raw), lines,
+		)
+		pruned++
+	}
+	return out, pruned
+}
+
+// AttachDynamicContext appends volatile per-turn context (timestamp, live MEMORY.md)
+// to the latest user message in a shallow copy of msgs, keeping the system prompt and
+// earlier conversation history 100% static and cache-aligned.
+func AttachDynamicContext(msgs []provider.Message, dynamicCtx string) []provider.Message {
+	dynamicCtx = strings.TrimSpace(dynamicCtx)
+	if dynamicCtx == "" || len(msgs) == 0 {
+		return msgs
+	}
+	out := make([]provider.Message, len(msgs))
+	copy(out, msgs)
+	for i := len(out) - 1; i >= 0; i-- {
+		if out[i].Role == "user" {
+			out[i].Content = out[i].Content + "\n\n" + dynamicCtx
+			return out
+		}
+	}
+	return append(out, provider.Message{Role: "user", Content: dynamicCtx})
+}
+
 // CompactMessages summarizes older turns when token usage exceeds 75% of contextWindow.
 // Keeps the most recent keepRecent messages intact and folds earlier messages into a compact summary.
 func (h *Harness) CompactMessages(msgs []provider.Message, contextWindow int, keepRecent int) ([]provider.Message, bool) {

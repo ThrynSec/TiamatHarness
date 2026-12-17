@@ -1,4 +1,4 @@
-import type { BotSnapshot, Message, ProviderConfig, Session, TeamConfig } from './types';
+import type { BotDiscordStatus, BotSnapshot, Message, ProviderConfig, Session, TeamConfig } from './types';
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -44,6 +44,28 @@ export const api = {
     }),
   deleteBot: (botId: string) =>
     req<void>(`/api/bots/${encodeURIComponent(botId)}`, { method: 'DELETE' }),
+  getBotDiscord: (botId: string) =>
+    req<BotDiscordStatus>(`/api/bots/${encodeURIComponent(botId)}/discord`),
+  updateBotDiscord: (
+    botId: string,
+    body: {
+      enabled: boolean;
+      token?: string;
+      clear_token?: boolean;
+      admin_user_ids?: string[];
+      channel_ids?: string[];
+      debounce_ms?: number;
+    }
+  ) =>
+    req<BotDiscordStatus>(`/api/bots/${encodeURIComponent(botId)}/discord`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  muteBotDiscord: (botId: string, muted: boolean) =>
+    req<BotDiscordStatus>(`/api/bots/${encodeURIComponent(botId)}/discord/mute`, {
+      method: 'POST',
+      body: JSON.stringify({ muted }),
+    }),
   listSessions: (botId?: string) =>
     req<{ sessions: Session[] }>(`/api/sessions${botId ? `?bot_id=${encodeURIComponent(botId)}` : ''}`),
   createSession: (body: { bot_id?: string; team_id?: string; kind?: string; title?: string }) =>

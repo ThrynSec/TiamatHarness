@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -283,6 +284,7 @@ func (m *Manager) ListTools(botID string) []provider.ToolDefinition {
 	m.mu.RUnlock()
 
 	if botID == "" || allowFn == nil {
+		sort.Slice(all, func(i, j int) bool { return all[i].Name < all[j].Name })
 		return all
 	}
 	allowlist := allowFn(botID)
@@ -294,6 +296,7 @@ func (m *Manager) ListTools(botID string) []provider.ToolDefinition {
 			builtinsOnly = append(builtinsOnly, b.def)
 		}
 		m.mu.RUnlock()
+		sort.Slice(builtinsOnly, func(i, j int) bool { return builtinsOnly[i].Name < builtinsOnly[j].Name })
 		return builtinsOnly
 	}
 
@@ -303,6 +306,7 @@ func (m *Manager) ListTools(botID string) []provider.ToolDefinition {
 			filtered = append(filtered, t)
 		}
 	}
+	sort.Slice(filtered, func(i, j int) bool { return filtered[i].Name < filtered[j].Name })
 	return filtered
 }
 

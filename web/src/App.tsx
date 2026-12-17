@@ -5,6 +5,7 @@ import remarkGfm from 'remark-gfm';
 import {
   ArrowUp,
   Bot,
+  MessageCircle,
   MessageSquare,
   Minus,
   Moon,
@@ -40,7 +41,13 @@ import {
 } from './components/InlineCards';
 import { BotStudioDrawer } from './components/BotStudioDrawer';
 import { SettingsModal } from './components/SettingsModal';
-import { LavaFloorBackground } from './components/LavaFloorBackground';
+import { DiscordConnectModal } from './components/DiscordConnectModal';
+import {
+  ELEMENTAL_FLOORS,
+  ElementalFloorBackground,
+  pickRandomFloor,
+  type ElementalFloor,
+} from './components/ElementalFloorBackground';
 import { playDragonRoar, useKonamiCode } from './utils/konami';
 
 declare global {
@@ -70,30 +77,33 @@ export default function App() {
   const [selectedBotId, setSelectedBotId] = useState<string>('');
   const [activeSessionId, setActiveSessionId] = useState<string>('');
   const [studioBot, setStudioBot] = useState<BotSnapshot | null>(null);
+  const [discordBot, setDiscordBot] = useState<BotSnapshot | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [creatingBot, setCreatingBot] = useState(false);
   const [newBotId, setNewBotId] = useState('');
   const [newBotName, setNewBotName] = useState('');
   const [newBotSoul, setNewBotSoul] = useState('');
 
-  // Konami Code Lava Floor Easter Egg
-  const [lavaMode, setLavaMode] = useState(false);
-  const [lavaToast, setLavaToast] = useState('');
+  // Konami Code Elemental Dragon-Lair Floor Easter Egg
+  const [activeFloor, setActiveFloor] = useState<ElementalFloor | null>(null);
+  const [floorToast, setFloorToast] = useState('');
 
   const handleKonami = useCallback(() => {
-    setLavaMode((prev) => {
-      const next = !prev;
-      if (next) {
-        playDragonRoar();
-        setLavaToast('Tiamat Awakens — Volcanic Floor Activated');
-      } else {
-        setLavaToast('Volcanic Floor Cooled');
-      }
-      setTimeout(() => setLavaToast(''), 3200);
+    setActiveFloor((prev) => {
+      const next = pickRandomFloor(prev);
+      playDragonRoar();
+      const meta = ELEMENTAL_FLOORS.find((f) => f.id === next);
+      setFloorToast(meta?.toastText ?? 'Tiamat Awakens');
+      setTimeout(() => setFloorToast(''), 3200);
       return next;
     });
   }, []);
   useKonamiCode(handleKonami);
+
+  const activeFloorMeta = useMemo(
+    () => ELEMENTAL_FLOORS.find((f) => f.id === activeFloor) ?? null,
+    [activeFloor]
+  );
 
   // Composer state
   const [input, setInput] = useState('');
@@ -394,7 +404,7 @@ export default function App() {
 
   return (
     <div className="relative flex h-full w-full flex-col overflow-hidden bg-[var(--bg)] text-[var(--ink)]">
-      {lavaMode && <LavaFloorBackground />}
+      {activeFloor && <ElementalFloorBackground floor={activeFloor} />}
 
       {/* Custom Integrated Titlebar (for frameless native desktop window) */}
       {isDesktop && (
@@ -411,13 +421,19 @@ export default function App() {
           }}
           className="relative z-10 flex h-9 shrink-0 select-none items-center justify-between border-b border-[var(--border)] bg-[var(--surface)]/85 px-3 backdrop-blur-sm"
         >
-          <div className="flex items-center gap-2 pointer-events-none">
-            <img src="/logo.png" alt="Tiamat" className="h-4 w-4 object-contain" />
-            <span className="font-serif text-sm tracking-wide">Tiamat Harness</span>
-            {lavaMode && (
-              <span className="rounded-full bg-orange-500/20 px-1.5 py-0.5 text-[10px] font-medium text-orange-600 dark:text-orange-400">
-                Volcanic Floor
-              </span>
+          <div className="flex items-center gap-2">
+            <img src="/logo.png" alt="Tiamat" className="h-4 w-4 object-contain pointer-events-none" />
+            <span className="font-serif text-sm tracking-wide pointer-events-none">Tiamat Harness</span>
+            {activeFloorMeta && (
+              <button
+                type="button"
+                onClick={() => setActiveFloor(null)}
+                title="Clear elemental floor"
+                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium cursor-pointer ${activeFloorMeta.badgeClass}`}
+              >
+                {activeFloorMeta.label}
+                <X className="h-2.5 w-2.5" />
+              </button>
             )}
           </div>
           <div className="flex items-center gap-0.5">
@@ -746,13 +762,23 @@ export default function App() {
 
             <div className="flex items-center gap-2">
               {activeBot && (
-                <button
-                  type="button"
-                  onClick={() => setStudioBot(activeBot)}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer"
-                >
-                  <SlidersHorizontal className="h-3.5 w-3.5" /> Bot Studio
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setDiscordBot(activeBot)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-500/35 bg-indigo-500/10 px-3 py-1.5 text-xs font-medium text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/20 transition-colors cursor-pointer"
+                  >
+                    <MessageCircle className="h-3.5 w-3.5" />
+                    {activeBot.config.discord?.enabled ? 'Discord' : 'Connect Discord'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStudioBot(activeBot)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer"
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" /> Bot Studio
+                  </button>
+                </>
               )}
               <button
                 type="button"
@@ -956,11 +982,11 @@ export default function App() {
         </main>
       </div>
 
-      {/* Volcanic Floor Easter Egg Toast */}
-      {lavaToast && (
-        <div className="fixed bottom-6 right-6 z-50 rounded-2xl border border-orange-500/40 bg-[var(--surface)] px-4 py-2.5 text-xs font-medium shadow-xl flex items-center gap-2">
+      {/* Elemental Floor Easter Egg Toast */}
+      {floorToast && (
+        <div className="fixed bottom-6 right-6 z-50 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-xs font-medium shadow-xl flex items-center gap-2">
           <img src="/logo.png" alt="Tiamat" className="h-5 w-5 object-contain" />
-          <span>{lavaToast}</span>
+          <span>{floorToast}</span>
         </div>
       )}
 
@@ -1024,6 +1050,7 @@ export default function App() {
       <BotStudioDrawer
         bot={studioBot}
         onClose={() => setStudioBot(null)}
+        onOpenDiscord={(b) => setDiscordBot(b)}
         onUpdated={(updated) => {
           setStudioBot(updated);
           qc.invalidateQueries({ queryKey: ['bots'] });
@@ -1033,6 +1060,13 @@ export default function App() {
           setStudioBot(null);
           qc.invalidateQueries({ queryKey: ['bots'] });
         }}
+      />
+
+      {/* Discord Bot Integration Modal */}
+      <DiscordConnectModal
+        bot={discordBot}
+        onClose={() => setDiscordBot(null)}
+        onChanged={() => qc.invalidateQueries({ queryKey: ['bots'] })}
       />
 
       {/* Settings & API Providers Modal */}

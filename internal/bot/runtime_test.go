@@ -61,4 +61,18 @@ func TestBotHotReloadAndPromptCompilation(t *testing.T) {
 	if !strings.Contains(rt.Snapshot().Memory, "User likes Go.") {
 		t.Fatalf("expected memory fact to be persisted")
 	}
+
+	// Cache-aligned prompt check: CompileSystemPrompt must be byte-identical across different timestamps,
+	// while CompileDynamicContext carries volatile timestamp + MEMORY.md.
+	t1 := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 1, 1, 10, 5, 0, 0, time.UTC)
+	sys1 := rt.CompileSystemPrompt(PromptOptions{Channel: "web", ActiveTools: []string{"z_tool", "a_tool"}, Now: t1})
+	sys2 := rt.CompileSystemPrompt(PromptOptions{Channel: "web", ActiveTools: []string{"a_tool", "z_tool"}, Now: t2})
+	if sys1 != sys2 {
+		t.Fatalf("expected static system prompt to be byte-identical across turns and tool ordering:\nsys1=%s\nsys2=%s", sys1, sys2)
+	}
+	dyn := rt.CompileDynamicContext(PromptOptions{Now: t2})
+	if !strings.Contains(dyn, "2026-01-01T10:05:00Z") || !strings.Contains(dyn, "User likes Go.") {
+		t.Fatalf("expected dynamic context to contain timestamp and memory, got: %s", dyn)
+	}
 }
