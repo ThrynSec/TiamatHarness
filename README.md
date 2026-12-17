@@ -1,4 +1,10 @@
-# Tiamat Harness
+# UNSECURED - THIS PROJECT HAVE NOT BEEN SECURED PROPERLY, INSTALLATION IN NOT ADVISED
+
+<p align="center">
+  <img src="http://old.thryn.fr/tiamat/assets/logo.png" alt="Tiamat Harness Logo" width="160" />
+</p>
+
+<h1 align="center">Tiamat Harness</h1>
 
 > **A local-first, single-binary AI Agent Harness for persistent, life-like bots that interact with you and collaborate as a team.**
 
@@ -94,13 +100,3 @@ go build -buildvcs=false -o tiamat ./cmd/tiamat
 Open `http://127.0.0.1:8420` in your browser. Configure your API keys via environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or custom endpoints in `~/.tiamat/config.yaml`).
 
 ---
-
-## Implementation Status
-
-All 5 phases of the master specification are implemented and verified with `go test ./...`:
-
-- [x] **Phase 1 — Core Engine, SQLite & Providers:** Go server, SQLite WAL store, OpenAI & Anthropic streaming adapters, and multi-session REST/SSE API.
-- [x] **Phase 2 — Bot Runtime, Heartbeats & MCP:** Markdown brain loader with `fsnotify` hot-reload, cron Heartbeat runner, and MCP client with HITL gates.
-- [x] **Phase 3 — Kimi-Inspired Web UI & Procedural Avatars:** Embedded React frontend, 5×5 animated SVG avatars, collapsible tool/reasoning cards, and the Bot Studio Drawer.
-- [x] **Phase 4 — Teams & Swarms:** `spawn_swarm_agent` with budget/depth caps, Leader & Leaderless Team orchestration, shared Scratchpad, and Swarm Tree UI.
-- [x] **Phase 5 — Discord Adapter & Harness Polish:** Reactive & Ambient Discord modes, trust tiers, context compaction, FTS5 memory archiving, cost ledger, session forking, and workspace sandboxing.
