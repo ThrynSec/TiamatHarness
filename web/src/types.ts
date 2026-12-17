@@ -27,6 +27,9 @@ export type AvatarState = 'idle' | 'thinking' | 'answering' | 'error';
 export interface BotConfig {
   id: string;
   name: string;
+  owner_id?: string;
+  visibility?: 'private' | 'public' | 'shared' | string;
+  shared_with?: string[];
   provider?: string;
   model?: string;
   avatar: {
@@ -139,4 +142,17 @@ export interface BotDiscordStatus {
   jitter_minutes: number;
   max_unsolicited_per_day: number;
   last_error?: string;
+}
+
+export interface User {
+  id: string;
+  username: string;
+  role: 'superadmin' | 'admin' | 'user';
+  created_at?: string;
+}
+
+export interface AuthMeResponse {
+  authenticated: boolean;
+  has_web_users: boolean;
+  user?: User;
 }

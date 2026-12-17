@@ -31,13 +31,14 @@ func NewOpenAIClient(baseURL, apiKey string, customHeaders map[string]string) *O
 }
 
 type openAIRequest struct {
-	Model         string              `json:"model"`
-	Messages      []openAIMessage     `json:"messages"`
-	Tools         []openAITool        `json:"tools,omitempty"`
-	MaxTokens     int                 `json:"max_tokens,omitempty"`
-	Temperature   *float64            `json:"temperature,omitempty"`
-	Stream        bool                `json:"stream"`
-	StreamOptions *openAIStreamOption `json:"stream_options,omitempty"`
+	Model           string              `json:"model"`
+	Messages        []openAIMessage     `json:"messages"`
+	Tools           []openAITool        `json:"tools,omitempty"`
+	MaxTokens       int                 `json:"max_tokens,omitempty"`
+	Temperature     *float64            `json:"temperature,omitempty"`
+	ReasoningEffort string              `json:"reasoning_effort,omitempty"`
+	Stream          bool                `json:"stream"`
+	StreamOptions   *openAIStreamOption `json:"stream_options,omitempty"`
 }
 
 type openAIStreamOption struct {
@@ -148,13 +149,14 @@ func (c *OpenAIClient) StreamChat(ctx context.Context, req ChatRequest) (<-chan 
 	}
 
 	payload := openAIRequest{
-		Model:         req.Model,
-		Messages:      msgs,
-		Tools:         tools,
-		MaxTokens:     req.MaxTokens,
-		Temperature:   req.Temperature,
-		Stream:        true,
-		StreamOptions: &openAIStreamOption{IncludeUsage: true},
+		Model:           req.Model,
+		Messages:        msgs,
+		Tools:           tools,
+		MaxTokens:       req.MaxTokens,
+		Temperature:     req.Temperature,
+		ReasoningEffort: req.ReasoningEffort,
+		Stream:          true,
+		StreamOptions:   &openAIStreamOption{IncludeUsage: true},
 	}
 
 	bodyBytes, err := json.Marshal(payload)

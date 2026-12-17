@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { MessageCircle, Save, Trash2, X } from 'lucide-react';
+import { Globe, Lock, MessageCircle, Save, Trash2, Users, X } from 'lucide-react';
 import { api } from '../api';
-import type { AvatarEyes, AvatarHead, AvatarPalette, AvatarState, BotSnapshot } from '../types';
+import type { AvatarEyes, AvatarHead, AvatarPalette, AvatarState, BotSnapshot, User } from '../types';
 import { EYE_SHAPES, HEAD_SHAPES, PALETTE_HEX, ProceduralAvatar } from './ProceduralAvatar';
 
 const BRAIN_FILES = ['SOUL.md', 'HEARTBEAT.md', 'MEMORY.md', 'SKILLS.md', 'bot.yaml'] as const;
@@ -20,6 +20,14 @@ function serializeBotYaml(bot: BotSnapshot): string {
     `id: ${bot.config.id}`,
     `name: ${bot.config.name}`,
   ];
+  if (bot.config.owner_id) lines.push(`owner_id: ${bot.config.owner_id}`);
+  lines.push(`visibility: ${bot.config.visibility || 'private'}`);
+  if (bot.config.shared_with && bot.config.shared_with.length > 0) {
+    lines.push('shared_with:');
+    for (const uid of bot.config.shared_with) {
+      lines.push(`  - ${uid}`);
+    }
+  }
   if (bot.config.provider) lines.push(`provider: ${bot.config.provider}`);
   if (bot.config.model) lines.push(`model: ${bot.config.model}`);
   lines.push('avatar:');
@@ -48,6 +56,15 @@ export const BotStudioDrawer: React.FC<BotStudioDrawerProps> = ({
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [allUsers, setAllUsers] = useState<User[]>([]);
+
+  useEffect(() => {
+    if (!bot) return;
+    api
+      .listUsers()
+      .then((res) => setAllUsers(res.users ?? []))
+      .catch(() => {});
+  }, [bot?.id]);
 
   useEffect(() => {
     setConfirmDelete(false);
@@ -94,6 +111,19 @@ export const BotStudioDrawer: React.FC<BotStudioDrawerProps> = ({
     const updated = await api.updateBotFile(bot.id, 'bot.yaml', yamlContent);
     onUpdated(updated);
   };
+
+  const handleVisibilityChange = async (visibility: 'private' | 'public' | 'shared', sharedWith: string[]) => {
+    const nextBot: BotSnapshot = {
+      ...bot,
+      config: { ...bot.config, visibility, shared_with: sharedWith },
+    };
+    const yamlContent = serializeBotYaml(nextBot);
+    const updated = await api.updateBotFile(bot.id, 'bot.yaml', yamlContent);
+    onUpdated(updated);
+  };
+
+  const currentVisibility = (bot.config.visibility as 'private' | 'public' | 'shared') || 'private';
+  const currentSharedWith = bot.config.shared_with ?? [];
 
   const currentPalette = (bot.config.avatar?.palette as AvatarPalette) || 'warm_sage';
   const currentHead = (bot.config.avatar?.head as AvatarHead) || 'horned';
@@ -258,6 +288,64 @@ export const BotStudioDrawer: React.FC<BotStudioDrawerProps> = ({
                   </button>
                 ))}
               </div>
+            </div>
+
+            <div className="pt-2 border-t border-[var(--border)] space-y-2">
+              <div className="text-xs font-medium text-[var(--ink-muted)]">Visibility &amp; Sharing</div>
+              <div className="grid grid-cols-3 gap-1 text-[11px]">
+                {(
+                  [
+                    { id: 'private', label: 'Private', icon: Lock },
+                    { id: 'public', label: 'Public', icon: Globe },
+                    { id: 'shared', label: 'Shared', icon: Users },
+                  ] as const
+                ).map(({ id, label, icon: Icon }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => handleVisibilityChange(id, currentSharedWith)}
+                    className={`flex items-center justify-center gap-1 rounded-lg border py-1.5 font-medium transition-colors cursor-pointer ${
+                      currentVisibility === id
+                        ? 'border-[var(--ink)] bg-[var(--surface)] text-[var(--ink)]'
+                        : 'border-[var(--border)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    <Icon className="h-3 w-3" />
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {currentVisibility === 'shared' && (
+                <div className="space-y-1 pt-1">
+                  {allUsers.length === 0 ? (
+                    <p className="text-[11px] text-[var(--ink-muted)]">
+                      Create users in Settings → Users to share this bot.
+                    </p>
+                  ) : (
+                    allUsers.map((u) => {
+                      const checked = currentSharedWith.includes(u.id) || currentSharedWith.includes(u.username);
+                      return (
+                        <label
+                          key={u.id}
+                          className="flex items-center gap-2 rounded-lg px-2 py-1 text-xs hover:bg-[var(--surface-subtle)] cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {
+                              const next = checked
+                                ? currentSharedWith.filter((x) => x !== u.id && x !== u.username)
+                                : [...currentSharedWith, u.id];
+                              handleVisibilityChange('shared', next);
+                            }}
+                          />
+                          <span className="truncate">{u.username}</span>
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
+              )}
             </div>
           </div>
 

@@ -113,6 +113,14 @@ func PresetProviders() []ProviderConfig {
 			RequiresKey: boolPtr(true),
 		},
 		{
+			Name:        "google",
+			DisplayName: "Google (Gemini)",
+			Protocol:    "openai",
+			BaseURL:     "https://generativelanguage.googleapis.com/v1beta/openai",
+			APIKeyEnv:   "GEMINI_API_KEY",
+			RequiresKey: boolPtr(true),
+		},
+		{
 			Name:        "qwencloud-payg",
 			DisplayName: "Qwencloud (Pay-as-you-go)",
 			Protocol:    "openai",

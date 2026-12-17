@@ -148,10 +148,11 @@ func main() {
 	flag.Parse()
 
 	rt, err := app.Start(app.Options{
-		HomeDir:      *homeFlag,
-		Host:         *hostFlag,
-		Port:         *portFlag,
-		FallbackPort: true,
+		HomeDir:            *homeFlag,
+		Host:               *hostFlag,
+		Port:               *portFlag,
+		FallbackPort:       true,
+		EnableDesktopToken: true,
 	})
 	if err != nil {
 		log.Fatalf("start tiamat harness: %v", err)
@@ -209,7 +210,7 @@ func main() {
 	})
 
 	w.SetSize(1280, 840, webview2.HintNone)
-	w.Navigate(rt.URL)
+	w.Navigate(rt.DesktopURL)
 	w.Run()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

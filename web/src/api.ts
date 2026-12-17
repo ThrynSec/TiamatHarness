@@ -1,4 +1,4 @@
-import type { BotDiscordStatus, BotSnapshot, Message, ProviderConfig, Session, TeamConfig } from './types';
+import type { AuthMeResponse, BotDiscordStatus, BotSnapshot, Message, ProviderConfig, Session, TeamConfig, User } from './types';
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -14,6 +14,18 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getAuthMe: () => req<AuthMeResponse>('/api/auth/me'),
+  login: (username: string, password: string) =>
+    req<{ authenticated: boolean; user: User }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  logout: () => req<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  listUsers: () => req<{ users: User[] }>('/api/users'),
+  createUser: (body: { username: string; password: string; role: 'user' | 'admin' }) =>
+    req<User>('/api/users', { method: 'POST', body: JSON.stringify(body) }),
+  deleteUser: (id: string) =>
+    req<void>(`/api/users/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   getProviders: () =>
     req<{ providers: ProviderConfig[]; defaults: { provider: string; model: string; theme: string } }>('/api/providers'),
   updateProvider: (
@@ -80,7 +92,10 @@ export const api = {
   pickFolder: () => req<{ path: string; canceled: boolean }>('/api/dialog/pick-folder', { method: 'POST' }),
   deleteSession: (id: string) =>
     req<void>(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  sendMessage: (sessionId: string, body: { content: string; provider?: string; model?: string }) =>
+  sendMessage: (
+    sessionId: string,
+    body: { content: string; provider?: string; model?: string; reasoning_effort?: string }
+  ) =>
     req<{ message: Message }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: 'POST',
       body: JSON.stringify(body),

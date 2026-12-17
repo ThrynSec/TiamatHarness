@@ -26,8 +26,8 @@ func TestLoadCreatesDefaultWorkspaceAndConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reload failed: %v", err)
 	}
-	if len(cfg2.Providers) != 8 {
-		t.Fatalf("expected 8 preset providers, got %d", len(cfg2.Providers))
+	if len(cfg2.Providers) != 9 {
+		t.Fatalf("expected 9 preset providers, got %d", len(cfg2.Providers))
 	}
 	for _, p := range cfg2.Providers {
 		if len(p.Models) != 0 {

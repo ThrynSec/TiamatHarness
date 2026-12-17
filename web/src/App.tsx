@@ -6,6 +6,7 @@ import {
   ArrowUp,
   Bot,
   FolderOpen,
+  LogOut,
   MessageCircle,
   MessageSquare,
   Minus,
@@ -45,6 +46,7 @@ import { BotStudioDrawer } from './components/BotStudioDrawer';
 import { SettingsModal } from './components/SettingsModal';
 import { DiscordConnectModal } from './components/DiscordConnectModal';
 import { TeamEditorModal } from './components/TeamEditorModal';
+import { AuthGate } from './components/AuthGate';
 import {
   ELEMENTAL_FLOORS,
   ElementalFloorBackground,
@@ -114,6 +116,13 @@ export default function App() {
   const [input, setInput] = useState('');
   const [selectedProvider, setSelectedProvider] = useState('');
   const [selectedModel, setSelectedModel] = useState('');
+  const [effortLevel, setEffortLevel] = useState<string>(() => {
+    try {
+      return localStorage.getItem('tiamat_effort') || '';
+    } catch {
+      return '';
+    }
+  });
   const [pendingWorkspaceDir, setPendingWorkspaceDir] = useState('');
   const [pickingFolder, setPickingFolder] = useState(false);
 
@@ -140,35 +149,49 @@ export default function App() {
     }
   }, [dark]);
 
+  const authQuery = useQuery({
+    queryKey: ['auth-me'],
+    queryFn: api.getAuthMe,
+    retry: false,
+  });
+
+  const isAuthenticated = authQuery.data?.authenticated === true;
+  const currentUser = authQuery.data?.user ?? null;
+
   const providersQuery = useQuery({
     queryKey: ['providers'],
     queryFn: api.getProviders,
+    enabled: isAuthenticated,
   });
 
   const botsQuery = useQuery({
     queryKey: ['bots'],
     queryFn: api.listBots,
+    enabled: isAuthenticated,
   });
 
   const sessionsQuery = useQuery({
     queryKey: ['sessions'],
     queryFn: () => api.listSessions(),
+    enabled: isAuthenticated,
   });
 
   const teamsQuery = useQuery({
     queryKey: ['teams'],
     queryFn: api.listTeams,
+    enabled: isAuthenticated,
   });
 
   const activeSessionQuery = useQuery({
     queryKey: ['session', activeSessionId],
     queryFn: () => api.getSession(activeSessionId),
-    enabled: !!activeSessionId,
+    enabled: isAuthenticated && !!activeSessionId,
   });
 
   const mcpToolsQuery = useQuery({
     queryKey: ['mcp-tools', selectedBotId],
     queryFn: () => api.listMCPTools(selectedBotId || undefined),
+    enabled: isAuthenticated,
   });
 
   const bots = botsQuery.data?.bots ?? [];
@@ -450,6 +473,7 @@ export default function App() {
       content: text,
       provider: selectedProvider,
       model: selectedModel,
+      reasoning_effort: effortLevel || undefined,
     });
     await qc.invalidateQueries({ queryKey: ['session', sid] });
   };
@@ -461,6 +485,25 @@ export default function App() {
 
   const messages: Message[] = activeSessionQuery.data?.messages ?? [];
   const activeAvatarState = avatarStates[activeBot?.id || '__default__'] || 'idle';
+
+  if (authQuery.isLoading) {
+    return (
+      <div className="flex h-full w-full items-center justify-center bg-[var(--bg)] text-[var(--ink-muted)] text-xs">
+        Loading Tiamat Harness…
+      </div>
+    );
+  }
+
+  if (!isAuthenticated) {
+    return (
+      <AuthGate
+        hasWebUsers={Boolean(authQuery.data?.has_web_users)}
+        onLoggedIn={() => {
+          qc.invalidateQueries({ queryKey: ['auth-me'] });
+        }}
+      />
+    );
+  }
 
   return (
     <div className="relative flex h-full w-full flex-col overflow-hidden bg-[var(--bg)] text-[var(--ink)]">
@@ -829,6 +872,29 @@ export default function App() {
                 </>
               )}
             </div>
+
+            {/* Signed-in User Footer (hidden for passwordless desktop superadmin) */}
+            {currentUser && currentUser.role !== 'superadmin' && (
+              <div className="flex items-center justify-between border-t border-[var(--border)] px-4 py-2.5 text-xs">
+                <div className="min-w-0">
+                  <div className="truncate font-medium">{currentUser.username}</div>
+                  <div className="font-mono text-[10px] text-[var(--ink-muted)]">{currentUser.role}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await api.logout();
+                    setActiveSessionId('');
+                    qc.clear();
+                    qc.invalidateQueries({ queryKey: ['auth-me'] });
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] cursor-pointer"
+                  title="Sign out"
+                >
+                  <LogOut className="h-3.5 w-3.5" /> Sign out
+                </button>
+              </div>
+            )}
           </aside>
         )}
 
@@ -1089,7 +1155,26 @@ export default function App() {
                 className="w-full resize-none bg-transparent px-5 pt-4 pb-2 text-sm text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:outline-none"
               />
               <div className="flex items-center justify-between px-4 pb-3 pt-1">
-                <div className="flex items-center gap-2 text-xs text-[var(--ink-muted)]">
+                <div className="flex items-center gap-2 text-xs text-[var(--ink-muted)] flex-wrap">
+                  <select
+                    value={effortLevel}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setEffortLevel(val);
+                      try {
+                        localStorage.setItem('tiamat_effort', val);
+                      } catch {
+                        // ignore
+                      }
+                    }}
+                    title="Reasoning effort level"
+                    className="rounded-full border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink)] focus:outline-none cursor-pointer"
+                  >
+                    <option value="">Effort: Auto</option>
+                    <option value="low">Effort: Low</option>
+                    <option value="medium">Effort: Medium</option>
+                    <option value="high">Effort: High</option>
+                  </select>
                   {modelOptions.length > 0 ? (
                     <select
                       value={`${selectedProvider}::${selectedModel}`}
@@ -1264,8 +1349,12 @@ export default function App() {
         open={settingsOpen}
         providers={providers}
         defaults={defaults}
+        currentUser={currentUser}
         onClose={() => setSettingsOpen(false)}
-        onChanged={() => qc.invalidateQueries({ queryKey: ['providers'] })}
+        onChanged={() => {
+          qc.invalidateQueries({ queryKey: ['providers'] });
+          qc.invalidateQueries({ queryKey: ['auth-me'] });
+        }}
       />
     </div>
   );

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"tiamat-harness/internal/bot"
 	"tiamat-harness/internal/config"
 	"tiamat-harness/internal/provider"
 	"tiamat-harness/internal/store"
@@ -169,5 +170,98 @@ func TestMultiTurnConversationOpenAIAndAnthropicSSE(t *testing.T) {
 	_ = json.NewDecoder(traceResp.Body).Decode(&traceList)
 	if len(traceList.Traces) != 2 {
 		t.Fatalf("expected 2 persisted traces, got %d", len(traceList.Traces))
+	}
+}
+
+func TestAuthDesktopSuperadminWebLoginAndBotVisibility(t *testing.T) {
+	homeDir := t.TempDir()
+	cfg := config.DefaultConfig(homeDir)
+	st, err := store.Open(filepath.Join(homeDir, "tiamat.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	reg, _ := provider.NewRegistry(cfg)
+	bm, _ := bot.NewManager(filepath.Join(homeDir, "bots"), filepath.Join(homeDir, "workspaces"))
+	defer bm.Close()
+
+	srv := New(cfg, st, reg)
+	srv.SetBots(bm)
+	srv.EnableAuth("desktop-secret-token")
+
+	ts := httptest.NewServer(srv.Router())
+	defer ts.Close()
+
+	// 1. Unauthenticated web client: has_web_users=false, /api/bots returns 401
+	meResp, _ := http.Get(ts.URL + "/api/auth/me")
+	var me struct {
+		Authenticated bool `json:"authenticated"`
+		HasWebUsers   bool `json:"has_web_users"`
+	}
+	_ = json.NewDecoder(meResp.Body).Decode(&me)
+	meResp.Body.Close()
+	if me.Authenticated || me.HasWebUsers {
+		t.Fatalf("expected unauthenticated with no web users, got %+v", me)
+	}
+	unauthBots, _ := http.Get(ts.URL + "/api/bots")
+	if unauthBots.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on /api/bots, got %d", unauthBots.StatusCode)
+	}
+	unauthBots.Body.Close()
+
+	// 2. Desktop superadmin creates user 'alice' and 3 bots (private, public, shared)
+	doAsDesktop := func(method, path, body string) *http.Response {
+		req, _ := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer desktop-secret-token")
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("desktop req %s %s: %v", method, path, err)
+		}
+		return r
+	}
+
+	uResp := doAsDesktop(http.MethodPost, "/api/users", `{"username":"alice","password":"secret123","role":"user"}`)
+	if uResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 creating alice, got %d", uResp.StatusCode)
+	}
+	var alice store.User
+	_ = json.NewDecoder(uResp.Body).Decode(&alice)
+	uResp.Body.Close()
+
+	doAsDesktop(http.MethodPost, "/api/bots", `{"id":"priv-bot","name":"Private","visibility":"private"}`).Body.Close()
+	doAsDesktop(http.MethodPost, "/api/bots", `{"id":"pub-bot","name":"Public","visibility":"public"}`).Body.Close()
+	doAsDesktop(http.MethodPost, "/api/bots", fmt.Sprintf(`{"id":"shared-bot","name":"Shared","visibility":"shared","shared_with":[%q]}`, alice.ID)).Body.Close()
+
+	// 3. Alice logs in via /api/auth/login and sees ONLY pub-bot and shared-bot
+	loginResp, err := http.Post(ts.URL+"/api/auth/login", "application/json", strings.NewReader(`{"username":"alice","password":"secret123"}`))
+	if err != nil || loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("alice login failed: err=%v status=%v", err, loginResp)
+	}
+	cookies := loginResp.Cookies()
+	loginResp.Body.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/bots", nil)
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	botsResp, err := http.DefaultClient.Do(req)
+	if err != nil || botsResp.StatusCode != http.StatusOK {
+		t.Fatalf("alice list bots failed: err=%v status=%v", err, botsResp)
+	}
+	var list struct {
+		Bots []bot.BotSnapshot `json:"bots"`
+	}
+	_ = json.NewDecoder(botsResp.Body).Decode(&list)
+	botsResp.Body.Close()
+
+	if len(list.Bots) != 2 {
+		t.Fatalf("expected alice to see 2 bots (public+shared), got %d: %+v", len(list.Bots), list.Bots)
+	}
+	for _, b := range list.Bots {
+		if b.ID == "priv-bot" {
+			t.Fatal("alice should not see private bot")
+		}
 	}
 }

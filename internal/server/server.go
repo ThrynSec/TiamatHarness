@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -38,10 +39,12 @@ type Server struct {
 	mcp       *mcp.Manager
 	teams     *team.Engine
 	harness   *harness.Harness
-	discord   *discord.Manager
-	hub       *Hub
-	frontend  fs.FS
-	router    chi.Router
+	discord      *discord.Manager
+	hub          *Hub
+	frontend     fs.FS
+	authEnabled  bool
+	desktopToken string
+	router       chi.Router
 }
 
 func New(cfg *config.Config, st *store.Store, prov *provider.Registry) *Server {
@@ -153,54 +156,82 @@ func (s *Server) buildRouter() chi.Router {
 	r.Use(corsMiddleware)
 
 	r.Route("/api", func(r chi.Router) {
+		// Public auth & health endpoints
 		r.Get("/health", s.handleHealth)
-		r.Get("/config", s.handleGetConfig)
-		r.Put("/config/defaults", s.handleUpdateDefaults)
-		r.Get("/providers", s.handleListProviders)
-		r.Put("/providers/{name}", s.handleUpdateProvider)
-		r.Post("/providers/{name}/detect", s.handleDetectProviderModels)
+		r.Get("/auth/me", s.handleAuthMe)
+		r.Post("/auth/login", s.handleAuthLogin)
+		r.Post("/auth/logout", s.handleAuthLogout)
 
-		// Bots
-		r.Get("/bots", s.handleListBots)
-		r.Post("/bots", s.handleCreateBot)
-		r.Get("/bots/{id}", s.handleGetBot)
-		r.Put("/bots/{id}/files/{filename}", s.handleUpdateBotFile)
-		r.Delete("/bots/{id}", s.handleDeleteBot)
-		r.Get("/bots/{id}/discord", s.handleGetBotDiscord)
-		r.Put("/bots/{id}/discord", s.handleUpdateBotDiscord)
-		r.Post("/bots/{id}/discord/mute", s.handleMuteBotDiscord)
+		// Authenticated endpoints
+		r.Group(func(r chi.Router) {
+			r.Use(s.requireAuthMiddleware)
 
-		// MCP & HITL Approvals
-		r.Get("/mcp/servers", s.handleListMCPServers)
-		r.Get("/mcp/tools", s.handleListMCPTools)
-		r.Post("/approvals/{id}", s.handleResolveApproval)
+			r.Get("/users", s.handleListUsers)
+			r.Post("/users", s.handleCreateUser)
+			r.Delete("/users/{id}", s.handleDeleteUser)
 
-		// Teams
-		r.Get("/teams", s.handleListTeams)
-		r.Post("/teams", s.handleUpsertTeam)
-		r.Delete("/teams/{id}", s.handleDeleteTeam)
-		r.Get("/sessions/{id}/scratchpad", s.handleListScratchpad)
+			r.Get("/config", s.handleGetConfig)
+			r.Put("/config/defaults", s.handleUpdateDefaults)
+			r.Get("/providers", s.handleListProviders)
+			r.Put("/providers/{name}", s.handleUpdateProvider)
+			r.Post("/providers/{name}/detect", s.handleDetectProviderModels)
 
-		// Harness: Cost Ledger, Session Forking, Memory Consolidation
-		r.Get("/ledger", s.handleCostLedger)
-		r.Post("/sessions/{id}/fork", s.handleForkSession)
-		r.Post("/bots/{id}/consolidate-memory", s.handleConsolidateMemory)
+			// Bots
+			r.Get("/bots", s.handleListBots)
+			r.Post("/bots", s.handleCreateBot)
+			r.Get("/bots/{id}", s.handleGetBot)
+			r.Put("/bots/{id}/files/{filename}", s.handleUpdateBotFile)
+			r.Delete("/bots/{id}", s.handleDeleteBot)
+			r.Get("/bots/{id}/discord", s.handleGetBotDiscord)
+			r.Put("/bots/{id}/discord", s.handleUpdateBotDiscord)
+			r.Post("/bots/{id}/discord/mute", s.handleMuteBotDiscord)
 
-		// Sessions & Streaming
-		r.Get("/sessions", s.handleListSessions)
-		r.Post("/sessions", s.handleCreateSession)
-		r.Get("/sessions/{id}", s.handleGetSession)
-		r.Patch("/sessions/{id}/workspace", s.handleUpdateSessionWorkspace)
-		r.Delete("/sessions/{id}", s.handleDeleteSession)
-		r.Get("/sessions/{id}/traces", s.handleListTraces)
-		r.Post("/sessions/{id}/messages", s.handlePostMessage)
-		r.Get("/sessions/{id}/stream", s.handleSessionStream)
-		r.Post("/dialog/pick-folder", s.handlePickFolder)
+			// MCP & HITL Approvals
+			r.Get("/mcp/servers", s.handleListMCPServers)
+			r.Get("/mcp/tools", s.handleListMCPTools)
+			r.Post("/approvals/{id}", s.handleResolveApproval)
+
+			// Teams
+			r.Get("/teams", s.handleListTeams)
+			r.Post("/teams", s.handleUpsertTeam)
+			r.Delete("/teams/{id}", s.handleDeleteTeam)
+			r.Get("/sessions/{id}/scratchpad", s.handleListScratchpad)
+
+			// Harness: Cost Ledger, Session Forking, Memory Consolidation
+			r.Get("/ledger", s.handleCostLedger)
+			r.Post("/sessions/{id}/fork", s.handleForkSession)
+			r.Post("/bots/{id}/consolidate-memory", s.handleConsolidateMemory)
+
+			// Sessions & Streaming
+			r.Get("/sessions", s.handleListSessions)
+			r.Post("/sessions", s.handleCreateSession)
+			r.Get("/sessions/{id}", s.handleGetSession)
+			r.Patch("/sessions/{id}/workspace", s.handleUpdateSessionWorkspace)
+			r.Delete("/sessions/{id}", s.handleDeleteSession)
+			r.Get("/sessions/{id}/traces", s.handleListTraces)
+			r.Post("/sessions/{id}/messages", s.handlePostMessage)
+			r.Get("/sessions/{id}/stream", s.handleSessionStream)
+			r.Post("/dialog/pick-folder", s.handlePickFolder)
+		})
 	})
 
 	if s.frontend != nil {
 		fileServer := http.FileServer(http.FS(s.frontend))
 		r.NotFound(func(w http.ResponseWriter, r *http.Request) {
+			// Native desktop passwordless superadmin handshake: set HttpOnly cookie and strip token from URL.
+			if s.desktopToken != "" {
+				if dt := r.URL.Query().Get("desktop_token"); dt != "" && subtle.ConstantTimeCompare([]byte(dt), []byte(s.desktopToken)) == 1 {
+					http.SetCookie(w, &http.Cookie{
+						Name:     sessionCookieName,
+						Value:    s.desktopToken,
+						Path:     "/",
+						HttpOnly: true,
+						SameSite: http.SameSiteLaxMode,
+					})
+					http.Redirect(w, r, "/", http.StatusFound)
+					return
+				}
+			}
 			if strings.HasPrefix(r.URL.Path, "/api/") {
 				writeError(w, http.StatusNotFound, "not found")
 				return
@@ -443,7 +474,15 @@ func (s *Server) handleListBots(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"bots": []any{}})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"bots": s.bots.List()})
+	u, _ := currentUser(r.Context())
+	all := s.bots.List()
+	visible := make([]bot.BotSnapshot, 0, len(all))
+	for _, b := range all {
+		if canAccessBot(u, b) {
+			visible = append(visible, b)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"bots": visible})
 }
 
 func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
@@ -455,6 +494,9 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
+	}
+	if u, ok := currentUser(r.Context()); ok && in.OwnerID == "" {
+		in.OwnerID = u.ID
 	}
 	rt, err := s.bots.CreateBot(in)
 	if err != nil {
@@ -475,7 +517,12 @@ func (s *Server) handleGetBot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "bot not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, rt.Snapshot())
+	snap := rt.Snapshot()
+	if u, ok := currentUser(r.Context()); ok && !canAccessBot(u, snap) {
+		writeError(w, http.StatusForbidden, "access denied to private bot")
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
 }
 
 func (s *Server) handleUpdateBotFile(w http.ResponseWriter, r *http.Request) {
@@ -782,10 +829,14 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if sessions == nil {
-		sessions = []store.Session{}
+	u, hasUser := currentUser(r.Context())
+	out := make([]store.Session, 0, len(sessions))
+	for _, sess := range sessions {
+		if !hasUser || u.Role == "superadmin" || sess.UserID == "" || sess.UserID == u.ID {
+			out = append(out, sess)
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": out})
 }
 
 type createSessionRequest struct {
@@ -811,10 +862,15 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if req.Title == "" {
 		req.Title = "New Session"
 	}
+	userID := ""
+	if u, ok := currentUser(r.Context()); ok {
+		userID = u.ID
+	}
 	sess, err := s.store.CreateSession(r.Context(), store.Session{
 		Kind:         req.Kind,
 		BotID:        req.BotID,
 		TeamID:       req.TeamID,
+		UserID:       userID,
 		ExternalID:   req.ExternalID,
 		Title:        req.Title,
 		WorkspaceDir: strings.TrimSpace(req.WorkspaceDir),
@@ -927,11 +983,12 @@ func (s *Server) handleListTraces(w http.ResponseWriter, r *http.Request) {
 }
 
 type postMessageRequest struct {
-	Content    string `json:"content"`
-	AuthorName string `json:"author_name,omitempty"`
-	Provider   string `json:"provider,omitempty"`
-	Model      string `json:"model,omitempty"`
-	System     string `json:"system,omitempty"`
+	Content         string `json:"content"`
+	AuthorName      string `json:"author_name,omitempty"`
+	Provider        string `json:"provider,omitempty"`
+	Model           string `json:"model,omitempty"`
+	System          string `json:"system,omitempty"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
@@ -1176,10 +1233,11 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 		start := time.Now()
 
 		stream, err := client.StreamChat(ctx, provider.ChatRequest{
-			Model:    modelID,
-			System:   systemPrompt,
-			Messages: chatMsgs,
-			Tools:    tools,
+			Model:           modelID,
+			System:          systemPrompt,
+			Messages:        chatMsgs,
+			Tools:           tools,
+			ReasoningEffort: req.ReasoningEffort,
 		})
 		if err != nil {
 			emitAvatar("error")

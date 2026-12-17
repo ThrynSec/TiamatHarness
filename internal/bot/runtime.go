@@ -424,15 +424,18 @@ func (m *Manager) List() []BotSnapshot {
 }
 
 type CreateBotInput struct {
-	ID        string           `json:"id"`
-	Name      string           `json:"name"`
-	Provider  string           `json:"provider,omitempty"`
-	Model     string           `json:"model,omitempty"`
-	Avatar    config.AvatarConfig `json:"avatar,omitempty"`
-	Soul      string           `json:"soul,omitempty"`
-	Heartbeat string           `json:"heartbeat,omitempty"`
-	Memory    string           `json:"memory,omitempty"`
-	Skills    string           `json:"skills,omitempty"`
+	ID         string              `json:"id"`
+	Name       string              `json:"name"`
+	OwnerID    string              `json:"owner_id,omitempty"`
+	Visibility string              `json:"visibility,omitempty"`
+	SharedWith []string            `json:"shared_with,omitempty"`
+	Provider   string              `json:"provider,omitempty"`
+	Model      string              `json:"model,omitempty"`
+	Avatar     config.AvatarConfig `json:"avatar,omitempty"`
+	Soul       string              `json:"soul,omitempty"`
+	Heartbeat  string              `json:"heartbeat,omitempty"`
+	Memory     string              `json:"memory,omitempty"`
+	Skills     string              `json:"skills,omitempty"`
 }
 
 var allowedBotFiles = map[string]bool{
@@ -472,12 +475,19 @@ func (m *Manager) CreateBot(in CreateBotInput) (*BotRuntime, error) {
 		av.Eyes = defAv.Eyes
 	}
 
+	vis := strings.ToLower(strings.TrimSpace(in.Visibility))
+	if vis != "public" && vis != "shared" {
+		vis = "private"
+	}
 	cfg := config.BotConfig{
-		ID:       id,
-		Name:     name,
-		Provider: in.Provider,
-		Model:    in.Model,
-		Avatar:   av,
+		ID:         id,
+		Name:       name,
+		OwnerID:    in.OwnerID,
+		Visibility: vis,
+		SharedWith: in.SharedWith,
+		Provider:   in.Provider,
+		Model:      in.Model,
+		Avatar:     av,
 	}
 	cfgBytes, err := yaml.Marshal(cfg)
 	if err != nil {
