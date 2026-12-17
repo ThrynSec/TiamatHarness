@@ -54,6 +54,7 @@ import { DiscordConnectModal } from './components/DiscordConnectModal';
 import { TeamEditorModal } from './components/TeamEditorModal';
 import { AuthGate } from './components/AuthGate';
 import { SwarmMonitorWindow } from './components/SwarmMonitorWindow';
+import { NewSessionModal } from './components/NewSessionModal';
 import {
   ELEMENTAL_FLOORS,
   ElementalFloorBackground,
@@ -98,6 +99,7 @@ export default function App() {
   const [discordBot, setDiscordBot] = useState<BotSnapshot | null>(null);
   const [teamModalOpen, setTeamModalOpen] = useState(false);
   const [editingTeam, setEditingTeam] = useState<TeamConfig | null>(null);
+  const [newSessionModalOpen, setNewSessionModalOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [creatingBot, setCreatingBot] = useState(false);
   const [newBotId, setNewBotId] = useState('');
@@ -954,7 +956,7 @@ export default function App() {
                 <>
                   <button
                     type="button"
-                    onClick={() => handleStartNewSession()}
+                    onClick={() => setNewSessionModalOpen(true)}
                     className="mb-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-[var(--border)] py-2 text-xs font-medium text-[var(--ink-muted)] hover:border-[var(--ink)] hover:text-[var(--ink)] transition-colors cursor-pointer"
                   >
                     <Plus className="h-3.5 w-3.5" /> New Session
@@ -1682,6 +1684,26 @@ export default function App() {
         bot={discordBot}
         onClose={() => setDiscordBot(null)}
         onChanged={() => qc.invalidateQueries({ queryKey: ['bots'] })}
+      />
+
+      {/* New Session Picker Modal (Existing Bot / Temporary Bot / Create New Bot) */}
+      <NewSessionModal
+        open={newSessionModalOpen}
+        bots={bots}
+        workspaceDir={pendingWorkspaceDir}
+        onClose={() => setNewSessionModalOpen(false)}
+        onSessionCreated={(sess, createdBotId) => {
+          if (createdBotId) {
+            setSelectedBotId(createdBotId);
+            qc.invalidateQueries({ queryKey: ['bots'] });
+          } else if (sess.bot_id) {
+            setSelectedBotId(sess.bot_id);
+          } else {
+            setSelectedBotId('');
+          }
+          setActiveSessionId(sess.id);
+          qc.invalidateQueries({ queryKey: ['sessions'] });
+        }}
       />
 
       {/* Team Create / Edit / Delete Modal */}
