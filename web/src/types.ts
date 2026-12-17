@@ -58,6 +58,7 @@ export interface Session {
   team_id?: string;
   external_id?: string;
   title: string;
+  workspace_dir?: string;
   parent_session_id?: string;
   created_at: string;
   updated_at: string;

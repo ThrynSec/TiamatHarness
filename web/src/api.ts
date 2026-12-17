@@ -68,10 +68,16 @@ export const api = {
     }),
   listSessions: (botId?: string) =>
     req<{ sessions: Session[] }>(`/api/sessions${botId ? `?bot_id=${encodeURIComponent(botId)}` : ''}`),
-  createSession: (body: { bot_id?: string; team_id?: string; kind?: string; title?: string }) =>
+  createSession: (body: { bot_id?: string; team_id?: string; kind?: string; title?: string; workspace_dir?: string }) =>
     req<Session>('/api/sessions', { method: 'POST', body: JSON.stringify(body) }),
   getSession: (id: string) =>
     req<{ session: Session; messages: Message[] }>(`/api/sessions/${encodeURIComponent(id)}`),
+  updateSessionWorkspace: (id: string, workspaceDir: string) =>
+    req<Session>(`/api/sessions/${encodeURIComponent(id)}/workspace`, {
+      method: 'PATCH',
+      body: JSON.stringify({ workspace_dir: workspaceDir }),
+    }),
+  pickFolder: () => req<{ path: string; canceled: boolean }>('/api/dialog/pick-folder', { method: 'POST' }),
   deleteSession: (id: string) =>
     req<void>(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   sendMessage: (sessionId: string, body: { content: string; provider?: string; model?: string }) =>

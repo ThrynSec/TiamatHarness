@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"os"
+	"os/exec"
 	"path"
+	"runtime"
 	"strings"
 	"time"
 
@@ -187,10 +190,12 @@ func (s *Server) buildRouter() chi.Router {
 		r.Get("/sessions", s.handleListSessions)
 		r.Post("/sessions", s.handleCreateSession)
 		r.Get("/sessions/{id}", s.handleGetSession)
+		r.Patch("/sessions/{id}/workspace", s.handleUpdateSessionWorkspace)
 		r.Delete("/sessions/{id}", s.handleDeleteSession)
 		r.Get("/sessions/{id}/traces", s.handleListTraces)
 		r.Post("/sessions/{id}/messages", s.handlePostMessage)
 		r.Get("/sessions/{id}/stream", s.handleSessionStream)
+		r.Post("/dialog/pick-folder", s.handlePickFolder)
 	})
 
 	if s.frontend != nil {
@@ -784,11 +789,12 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 type createSessionRequest struct {
-	Kind       string `json:"kind"`
-	BotID      string `json:"bot_id"`
-	TeamID     string `json:"team_id"`
-	ExternalID string `json:"external_id"`
-	Title      string `json:"title"`
+	Kind         string `json:"kind"`
+	BotID        string `json:"bot_id"`
+	TeamID       string `json:"team_id"`
+	ExternalID   string `json:"external_id"`
+	Title        string `json:"title"`
+	WorkspaceDir string `json:"workspace_dir"`
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
@@ -806,17 +812,66 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		req.Title = "New Session"
 	}
 	sess, err := s.store.CreateSession(r.Context(), store.Session{
-		Kind:       req.Kind,
-		BotID:      req.BotID,
-		TeamID:     req.TeamID,
-		ExternalID: req.ExternalID,
-		Title:      req.Title,
+		Kind:         req.Kind,
+		BotID:        req.BotID,
+		TeamID:       req.TeamID,
+		ExternalID:   req.ExternalID,
+		Title:        req.Title,
+		WorkspaceDir: strings.TrimSpace(req.WorkspaceDir),
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusCreated, sess)
+}
+
+func (s *Server) handleUpdateSessionWorkspace(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var body struct {
+		WorkspaceDir string `json:"workspace_dir"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	dir := strings.TrimSpace(body.WorkspaceDir)
+	if dir != "" {
+		info, err := os.Stat(dir)
+		if err != nil || !info.IsDir() {
+			writeError(w, http.StatusBadRequest, "workspace folder does not exist")
+			return
+		}
+	}
+	if err := s.store.UpdateSessionWorkspace(r.Context(), id, dir); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	sess, err := s.store.GetSession(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func (s *Server) handlePickFolder(w http.ResponseWriter, r *http.Request) {
+	if runtime.GOOS != "windows" {
+		writeError(w, http.StatusNotImplemented, "native folder picker is currently supported on Windows")
+		return
+	}
+	ps := `Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = 'Select Workspace Folder for Session'; $f.ShowNewFolderButton = $true; if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $f.SelectedPath }`
+	cmd := exec.CommandContext(r.Context(), "powershell.exe", "-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", ps)
+	out, err := cmd.Output()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "folder dialog failed: "+err.Error())
+		return
+	}
+	selected := strings.TrimSpace(string(out))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path":     selected,
+		"canceled": selected == "",
+	})
 }
 
 func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
@@ -1106,10 +1161,15 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 			chatMsgs, _ = s.harness.CompactMessages(chatMsgs, ctxWindow, 8)
 		}
 
-		// 3. Cache-aligned dynamic context: attach volatile timestamp & live MEMORY.md to the latest user turn.
+		// 3. Cache-aligned dynamic context: attach volatile timestamp, active workspace & live MEMORY.md to the latest user turn.
 		if activeBotRT != nil {
 			dynCtx := activeBotRT.CompileDynamicContext(bot.PromptOptions{Channel: sess.Kind})
+			if sess.WorkspaceDir != "" {
+				dynCtx += "\nActive Session Workspace: " + sess.WorkspaceDir
+			}
 			chatMsgs = harness.AttachDynamicContext(chatMsgs, dynCtx)
+		} else if sess.WorkspaceDir != "" {
+			chatMsgs = harness.AttachDynamicContext(chatMsgs, "<runtime_context>\nActive Session Workspace: "+sess.WorkspaceDir+"\n</runtime_context>")
 		}
 
 		emitAvatar("thinking")
@@ -1242,10 +1302,15 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 			chatMsgs, _ = s.harness.CompactMessages(chatMsgs, ctxWindow, 8)
 		}
 
-		// 3. Cache-aligned dynamic context: attach volatile timestamp & live MEMORY.md to the latest user turn.
+		// 3. Cache-aligned dynamic context: attach volatile timestamp, active workspace & live MEMORY.md to the latest user turn.
 		if activeBotRT != nil {
 			dynCtx := activeBotRT.CompileDynamicContext(bot.PromptOptions{Channel: sess.Kind})
+			if sess.WorkspaceDir != "" {
+				dynCtx += "\nActive Session Workspace: " + sess.WorkspaceDir
+			}
 			chatMsgs = harness.AttachDynamicContext(chatMsgs, dynCtx)
+		} else if sess.WorkspaceDir != "" {
+			chatMsgs = harness.AttachDynamicContext(chatMsgs, "<runtime_context>\nActive Session Workspace: "+sess.WorkspaceDir+"\n</runtime_context>")
 		}
 
 		emitAvatar("thinking")

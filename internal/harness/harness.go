@@ -70,7 +70,7 @@ func (h *Harness) RegisterBuiltinTools(mm *mcp.Manager) {
 
 	mm.RegisterBuiltin(provider.ToolDefinition{
 		Name:        "workspace_read",
-		Description: "Read a file inside this bot's sandboxed workspace directory.",
+		Description: "Read a file inside this session's active workspace directory (or the bot's default sandboxed workspace).",
 		Parameters: json.RawMessage(`{
 			"type": "object",
 			"properties": {"path": {"type": "string"}},
@@ -83,7 +83,7 @@ func (h *Harness) RegisterBuiltinTools(mm *mcp.Manager) {
 		if err := json.Unmarshal(args, &in); err != nil {
 			return "", err
 		}
-		data, err := h.ReadSandboxedFile(botID, in.Path)
+		data, err := h.ReadSessionFile(ctx, botID, sessionID, in.Path)
 		if err != nil {
 			return "", err
 		}
@@ -92,7 +92,7 @@ func (h *Harness) RegisterBuiltinTools(mm *mcp.Manager) {
 
 	mm.RegisterBuiltin(provider.ToolDefinition{
 		Name:        "workspace_write",
-		Description: "Write a file inside this bot's sandboxed workspace directory.",
+		Description: "Write a file inside this session's active workspace directory (or the bot's default sandboxed workspace).",
 		Parameters: json.RawMessage(`{
 			"type": "object",
 			"properties": {
@@ -109,7 +109,7 @@ func (h *Harness) RegisterBuiltinTools(mm *mcp.Manager) {
 		if err := json.Unmarshal(args, &in); err != nil {
 			return "", err
 		}
-		if err := h.WriteSandboxedFile(botID, in.Path, []byte(in.Content)); err != nil {
+		if err := h.WriteSessionFile(ctx, botID, sessionID, in.Path, []byte(in.Content)); err != nil {
 			return "", err
 		}
 		return "ok", nil
@@ -255,7 +255,10 @@ func (h *Harness) ResolveSandboxedPath(botID, relPath string) (string, error) {
 	if botID == "" {
 		botID = "default"
 	}
-	root := filepath.Join(h.workspacesDir, botID)
+	return resolveUnderRoot(filepath.Join(h.workspacesDir, botID), relPath)
+}
+
+func resolveUnderRoot(root, relPath string) (string, error) {
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return "", err
 	}
@@ -270,9 +273,40 @@ func (h *Harness) ResolveSandboxedPath(botID, relPath string) (string, error) {
 	}
 	rel, err := filepath.Rel(absRoot, absTarget)
 	if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
-		return "", fmt.Errorf("path %q escapes bot workspace sandbox", relPath)
+		return "", fmt.Errorf("path %q escapes workspace sandbox", relPath)
 	}
 	return absTarget, nil
+}
+
+func (h *Harness) sessionWorkspaceRoot(ctx context.Context, botID, sessionID string) string {
+	if sessionID != "" && h.store != nil {
+		if sess, err := h.store.GetSession(ctx, sessionID); err == nil && strings.TrimSpace(sess.WorkspaceDir) != "" {
+			return sess.WorkspaceDir
+		}
+	}
+	if botID == "" {
+		botID = "default"
+	}
+	return filepath.Join(h.workspacesDir, botID)
+}
+
+func (h *Harness) ReadSessionFile(ctx context.Context, botID, sessionID, relPath string) ([]byte, error) {
+	p, err := resolveUnderRoot(h.sessionWorkspaceRoot(ctx, botID, sessionID), relPath)
+	if err != nil {
+		return nil, err
+	}
+	return os.ReadFile(p)
+}
+
+func (h *Harness) WriteSessionFile(ctx context.Context, botID, sessionID, relPath string, data []byte) error {
+	p, err := resolveUnderRoot(h.sessionWorkspaceRoot(ctx, botID, sessionID), relPath)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(p, data, 0o644)
 }
 
 func (h *Harness) WriteSandboxedFile(botID, relPath string, data []byte) error {

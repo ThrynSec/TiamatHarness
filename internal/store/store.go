@@ -22,6 +22,7 @@ type Session struct {
 	TeamID          string    `json:"team_id,omitempty"`
 	ExternalID      string    `json:"external_id,omitempty"`
 	Title           string    `json:"title"`
+	WorkspaceDir    string    `json:"workspace_dir,omitempty"`
 	ParentSessionID string    `json:"parent_session_id,omitempty"`
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
@@ -78,6 +79,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     team_id TEXT,
     external_id TEXT,
     title TEXT,
+    workspace_dir TEXT,
     parent_session_id TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
@@ -161,6 +163,8 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("apply schema migrations: %w", err)
 	}
+	// Safe idempotent migration for existing databases created before workspace_dir existed.
+	_, _ = db.Exec(`ALTER TABLE sessions ADD COLUMN workspace_dir TEXT;`)
 
 	return &Store{db: db}, nil
 }
@@ -193,10 +197,10 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error
 		sess.UpdatedAt = now
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO sessions (id, kind, bot_id, team_id, external_id, title, parent_session_id, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO sessions (id, kind, bot_id, team_id, external_id, title, workspace_dir, parent_session_id, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, sess.ID, sess.Kind, nullStr(sess.BotID), nullStr(sess.TeamID), nullStr(sess.ExternalID),
-		sess.Title, nullStr(sess.ParentSessionID), sess.CreatedAt, sess.UpdatedAt)
+		sess.Title, nullStr(sess.WorkspaceDir), nullStr(sess.ParentSessionID), sess.CreatedAt, sess.UpdatedAt)
 	if err != nil {
 		return Session{}, fmt.Errorf("insert session: %w", err)
 	}
@@ -206,12 +210,12 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error
 func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, kind, COALESCE(bot_id,''), COALESCE(team_id,''), COALESCE(external_id,''),
-		       COALESCE(title,''), COALESCE(parent_session_id,''), created_at, updated_at
+		       COALESCE(title,''), COALESCE(workspace_dir,''), COALESCE(parent_session_id,''), created_at, updated_at
 		FROM sessions WHERE id = ?
 	`, id)
 	var sess Session
 	if err := row.Scan(&sess.ID, &sess.Kind, &sess.BotID, &sess.TeamID, &sess.ExternalID,
-		&sess.Title, &sess.ParentSessionID, &sess.CreatedAt, &sess.UpdatedAt); err != nil {
+		&sess.Title, &sess.WorkspaceDir, &sess.ParentSessionID, &sess.CreatedAt, &sess.UpdatedAt); err != nil {
 		return Session{}, err
 	}
 	return sess, nil
@@ -220,7 +224,7 @@ func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
 func (s *Store) ListSessions(ctx context.Context, botID, kind string) ([]Session, error) {
 	query := `
 		SELECT id, kind, COALESCE(bot_id,''), COALESCE(team_id,''), COALESCE(external_id,''),
-		       COALESCE(title,''), COALESCE(parent_session_id,''), created_at, updated_at
+		       COALESCE(title,''), COALESCE(workspace_dir,''), COALESCE(parent_session_id,''), created_at, updated_at
 		FROM sessions WHERE 1=1
 	`
 	var args []any
@@ -244,7 +248,7 @@ func (s *Store) ListSessions(ctx context.Context, botID, kind string) ([]Session
 	for rows.Next() {
 		var sess Session
 		if err := rows.Scan(&sess.ID, &sess.Kind, &sess.BotID, &sess.TeamID, &sess.ExternalID,
-			&sess.Title, &sess.ParentSessionID, &sess.CreatedAt, &sess.UpdatedAt); err != nil {
+			&sess.Title, &sess.WorkspaceDir, &sess.ParentSessionID, &sess.CreatedAt, &sess.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, sess)
@@ -256,6 +260,13 @@ func (s *Store) UpdateSessionTitle(ctx context.Context, id, title string) error 
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?
 	`, title, time.Now().UTC(), id)
+	return err
+}
+
+func (s *Store) UpdateSessionWorkspace(ctx context.Context, id, workspaceDir string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE sessions SET workspace_dir = ?, updated_at = ? WHERE id = ?
+	`, nullStr(workspaceDir), time.Now().UTC(), id)
 	return err
 }
 

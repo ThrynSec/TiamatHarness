@@ -5,6 +5,7 @@ import remarkGfm from 'remark-gfm';
 import {
   ArrowUp,
   Bot,
+  FolderOpen,
   MessageCircle,
   MessageSquare,
   Minus,
@@ -109,6 +110,8 @@ export default function App() {
   const [input, setInput] = useState('');
   const [selectedProvider, setSelectedProvider] = useState('');
   const [selectedModel, setSelectedModel] = useState('');
+  const [pendingWorkspaceDir, setPendingWorkspaceDir] = useState('');
+  const [pickingFolder, setPickingFolder] = useState(false);
 
   // Live SSE streaming state per active session
   const [avatarStates, setAvatarStates] = useState<Record<string, AvatarState>>({});
@@ -356,9 +359,49 @@ export default function App() {
       bot_id: targetBot || undefined,
       kind: 'bot_chat',
       title: 'New Session',
+      workspace_dir: pendingWorkspaceDir || undefined,
     });
     setActiveSessionId(sess.id);
     await qc.invalidateQueries({ queryKey: ['sessions'] });
+  };
+
+  const activeWorkspaceDir = activeSessionId
+    ? activeSessionQuery.data?.session.workspace_dir || ''
+    : pendingWorkspaceDir;
+
+  const workspaceLabel = useMemo(() => {
+    if (!activeWorkspaceDir) return 'Workspace';
+    const parts = activeWorkspaceDir.replace(/[/\\]+$/, '').split(/[/\\]/);
+    return parts[parts.length - 1] || activeWorkspaceDir;
+  }, [activeWorkspaceDir]);
+
+  const handlePickWorkspace = async () => {
+    if (pickingFolder) return;
+    setPickingFolder(true);
+    try {
+      const res = await api.pickFolder();
+      if (res.canceled || !res.path) return;
+      if (activeSessionId) {
+        await api.updateSessionWorkspace(activeSessionId, res.path);
+        await qc.invalidateQueries({ queryKey: ['session', activeSessionId] });
+      } else {
+        setPendingWorkspaceDir(res.path);
+      }
+    } catch {
+      // ignore if user cancels or platform doesn't support native picker
+    } finally {
+      setPickingFolder(false);
+    }
+  };
+
+  const handleClearWorkspace = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (activeSessionId) {
+      await api.updateSessionWorkspace(activeSessionId, '');
+      await qc.invalidateQueries({ queryKey: ['session', activeSessionId] });
+    } else {
+      setPendingWorkspaceDir('');
+    }
   };
 
   const handleSend = async (e?: React.FormEvent) => {
@@ -376,6 +419,7 @@ export default function App() {
         bot_id: selectedBotId || undefined,
         kind: 'bot_chat',
         title: text.slice(0, 50),
+        workspace_dir: pendingWorkspaceDir || undefined,
       });
       sid = sess.id;
       setActiveSessionId(sid);
@@ -963,6 +1007,30 @@ export default function App() {
                       <Settings className="h-3 w-3" /> No models configured — Open Settings
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={handlePickWorkspace}
+                    disabled={pickingFolder}
+                    title={activeWorkspaceDir || 'Select workspace folder for this session'}
+                    className={`inline-flex max-w-[180px] items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                      activeWorkspaceDir
+                        ? 'border-[var(--ink)]/30 bg-[var(--surface-subtle)] text-[var(--ink)]'
+                        : 'border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    <FolderOpen className="h-3 w-3 shrink-0" />
+                    <span className="truncate">{pickingFolder ? 'Choosing…' : workspaceLabel}</span>
+                    {activeWorkspaceDir && (
+                      <span
+                        role="button"
+                        onClick={handleClearWorkspace}
+                        title="Reset to default bot workspace"
+                        className="ml-0.5 rounded-full p-0.5 hover:bg-[var(--border)]"
+                      >
+                        <X className="h-2.5 w-2.5" />
+                      </span>
+                    )}
+                  </button>
                   <span className="inline-flex items-center gap-1 rounded-full bg-[var(--surface-subtle)] px-2.5 py-1 text-[11px]">
                     <Wrench className="h-3 w-3" />
                     {mcpToolsQuery.data?.tools.length ?? 0} tools
