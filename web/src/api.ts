@@ -1,0 +1,74 @@
+import type { BotSnapshot, Message, ProviderConfig, Session, TeamConfig } from './types';
+
+async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+    ...init,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: res.statusText }));
+    throw new Error(err.error || `HTTP ${res.status}`);
+  }
+  if (res.status === 204) return undefined as T;
+  return res.json();
+}
+
+export const api = {
+  getProviders: () =>
+    req<{ providers: ProviderConfig[]; defaults: { provider: string; model: string; theme: string } }>('/api/providers'),
+  updateProvider: (
+    name: string,
+    body: { api_key?: string; base_url?: string; clear_key?: boolean; enabled?: boolean }
+  ) =>
+    req<{ provider: ProviderConfig; defaults: { provider: string; model: string; theme: string } }>(
+      `/api/providers/${encodeURIComponent(name)}`,
+      { method: 'PUT', body: JSON.stringify(body) }
+    ),
+  detectProviderModels: (name: string) =>
+    req<{ provider: ProviderConfig; defaults: { provider: string; model: string; theme: string } }>(
+      `/api/providers/${encodeURIComponent(name)}/detect`,
+      { method: 'POST' }
+    ),
+  updateDefaults: (body: { provider?: string; model?: string; theme?: string }) =>
+    req<{ defaults: { provider: string; model: string; theme: string } }>('/api/config/defaults', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  listBots: () => req<{ bots: BotSnapshot[] }>('/api/bots'),
+  createBot: (body: { id: string; name: string; provider?: string; model?: string; avatar?: { palette?: string; eyes?: string }; soul?: string }) =>
+    req<BotSnapshot>('/api/bots', { method: 'POST', body: JSON.stringify(body) }),
+  updateBotFile: (botId: string, filename: string, content: string) =>
+    req<BotSnapshot>(`/api/bots/${encodeURIComponent(botId)}/files/${encodeURIComponent(filename)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ content }),
+    }),
+  deleteBot: (botId: string) =>
+    req<void>(`/api/bots/${encodeURIComponent(botId)}`, { method: 'DELETE' }),
+  listSessions: (botId?: string) =>
+    req<{ sessions: Session[] }>(`/api/sessions${botId ? `?bot_id=${encodeURIComponent(botId)}` : ''}`),
+  createSession: (body: { bot_id?: string; team_id?: string; kind?: string; title?: string }) =>
+    req<Session>('/api/sessions', { method: 'POST', body: JSON.stringify(body) }),
+  getSession: (id: string) =>
+    req<{ session: Session; messages: Message[] }>(`/api/sessions/${encodeURIComponent(id)}`),
+  deleteSession: (id: string) =>
+    req<void>(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  sendMessage: (sessionId: string, body: { content: string; provider?: string; model?: string }) =>
+    req<{ message: Message }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  listMCPTools: (botId?: string) =>
+    req<{ tools: { name: string; description?: string }[] }>(
+      `/api/mcp/tools${botId ? `?bot_id=${encodeURIComponent(botId)}` : ''}`
+    ),
+  resolveApproval: (approvalId: string, approved: boolean) =>
+    req<{ approval_id: string; approved: boolean }>(`/api/approvals/${encodeURIComponent(approvalId)}`, {
+      method: 'POST',
+      body: JSON.stringify({ approved }),
+    }),
+  listTeams: () => req<{ teams: TeamConfig[] }>('/api/teams'),
+  upsertTeam: (team: TeamConfig) =>
+    req<TeamConfig>('/api/teams', { method: 'POST', body: JSON.stringify(team) }),
+  deleteTeam: (id: string) =>
+    req<void>(`/api/teams/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+};

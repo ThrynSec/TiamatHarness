@@ -1,0 +1,1048 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import {
+  ArrowUp,
+  Bot,
+  MessageSquare,
+  Minus,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Plus,
+  Settings,
+  SlidersHorizontal,
+  Square,
+  Sun,
+  Trash2,
+  Users,
+  Wrench,
+  X,
+} from 'lucide-react';
+import { api } from './api';
+import type {
+  AvatarState,
+  BotSnapshot,
+  LiveToolEvent,
+  Message,
+  PendingApproval,
+  SwarmUpdate,
+  TeamHandoff,
+} from './types';
+import { ProceduralAvatar } from './components/ProceduralAvatar';
+import {
+  ApprovalGateCard,
+  ReasoningCard,
+  SwarmTreeCard,
+  TeamHandoffCard,
+  ToolCallCard,
+} from './components/InlineCards';
+import { BotStudioDrawer } from './components/BotStudioDrawer';
+import { SettingsModal } from './components/SettingsModal';
+import { LavaFloorBackground } from './components/LavaFloorBackground';
+import { playDragonRoar, useKonamiCode } from './utils/konami';
+
+declare global {
+  interface Window {
+    __tiamatDesktop?: boolean;
+    tiamatStartDrag?: () => void;
+    tiamatMinimize?: () => void;
+    tiamatToggleMaximize?: () => void;
+    tiamatClose?: () => void;
+  }
+}
+
+type SidebarTab = 'bots' | 'teams' | 'sessions';
+
+export default function App() {
+  const qc = useQueryClient();
+  const [dark, setDark] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('tiamat_theme') === 'dark';
+    } catch {
+      return false;
+    }
+  });
+  const themeSyncedRef = useRef(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarTab, setSidebarTab] = useState<SidebarTab>('bots');
+  const [selectedBotId, setSelectedBotId] = useState<string>('');
+  const [activeSessionId, setActiveSessionId] = useState<string>('');
+  const [studioBot, setStudioBot] = useState<BotSnapshot | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [creatingBot, setCreatingBot] = useState(false);
+  const [newBotId, setNewBotId] = useState('');
+  const [newBotName, setNewBotName] = useState('');
+  const [newBotSoul, setNewBotSoul] = useState('');
+
+  // Konami Code Lava Floor Easter Egg
+  const [lavaMode, setLavaMode] = useState(false);
+  const [lavaToast, setLavaToast] = useState('');
+
+  const handleKonami = useCallback(() => {
+    setLavaMode((prev) => {
+      const next = !prev;
+      if (next) {
+        playDragonRoar();
+        setLavaToast('Tiamat Awakens — Volcanic Floor Activated');
+      } else {
+        setLavaToast('Volcanic Floor Cooled');
+      }
+      setTimeout(() => setLavaToast(''), 3200);
+      return next;
+    });
+  }, []);
+  useKonamiCode(handleKonami);
+
+  // Composer state
+  const [input, setInput] = useState('');
+  const [selectedProvider, setSelectedProvider] = useState('');
+  const [selectedModel, setSelectedModel] = useState('');
+
+  // Live SSE streaming state per active session
+  const [avatarStates, setAvatarStates] = useState<Record<string, AvatarState>>({});
+  const [streamContent, setStreamContent] = useState('');
+  const [streamReasoning, setStreamReasoning] = useState('');
+  const [liveTools, setLiveTools] = useState<LiveToolEvent[]>([]);
+  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
+  const [swarmUpdates, setSwarmUpdates] = useState<SwarmUpdate[]>([]);
+  const [teamHandoffs, setTeamHandoffs] = useState<TeamHandoff[]>([]);
+  const [streamError, setStreamError] = useState('');
+  const [isStreaming, setIsStreaming] = useState(false);
+
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const isDesktop = typeof window !== 'undefined' && Boolean(window.__tiamatDesktop);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', dark);
+    try {
+      localStorage.setItem('tiamat_theme', dark ? 'dark' : 'light');
+    } catch {
+      // ignore storage errors
+    }
+  }, [dark]);
+
+  const providersQuery = useQuery({
+    queryKey: ['providers'],
+    queryFn: api.getProviders,
+  });
+
+  const botsQuery = useQuery({
+    queryKey: ['bots'],
+    queryFn: api.listBots,
+  });
+
+  const sessionsQuery = useQuery({
+    queryKey: ['sessions'],
+    queryFn: () => api.listSessions(),
+  });
+
+  const teamsQuery = useQuery({
+    queryKey: ['teams'],
+    queryFn: api.listTeams,
+  });
+
+  const activeSessionQuery = useQuery({
+    queryKey: ['session', activeSessionId],
+    queryFn: () => api.getSession(activeSessionId),
+    enabled: !!activeSessionId,
+  });
+
+  const mcpToolsQuery = useQuery({
+    queryKey: ['mcp-tools', selectedBotId],
+    queryFn: () => api.listMCPTools(selectedBotId || undefined),
+  });
+
+  const bots = botsQuery.data?.bots ?? [];
+  const teams = teamsQuery.data?.teams ?? [];
+  const sessions = sessionsQuery.data?.sessions ?? [];
+  const providers = providersQuery.data?.providers ?? [];
+  const defaults = providersQuery.data?.defaults ?? { provider: '', model: '', theme: 'light' };
+
+  // Sync saved theme preference from backend config.yaml on initial load
+  useEffect(() => {
+    if (themeSyncedRef.current || !providersQuery.data?.defaults?.theme) return;
+    themeSyncedRef.current = true;
+    const saved = providersQuery.data.defaults.theme;
+    if (saved === 'dark' || saved === 'light') {
+      setDark(saved === 'dark');
+    }
+  }, [providersQuery.data?.defaults?.theme]);
+
+  const handleToggleTheme = () => {
+    setDark((prev) => {
+      const next = !prev;
+      const theme = next ? 'dark' : 'light';
+      api.updateDefaults({ theme }).catch(() => {});
+      return next;
+    });
+  };
+
+  const handleDeleteBot = async (botId: string) => {
+    await api.deleteBot(botId);
+    if (selectedBotId === botId) setSelectedBotId('');
+    if (studioBot?.id === botId) setStudioBot(null);
+    await qc.invalidateQueries({ queryKey: ['bots'] });
+  };
+
+  const activeBot = useMemo(
+    () => bots.find((b) => b.id === (activeSessionQuery.data?.session.bot_id || selectedBotId)),
+    [bots, activeSessionQuery.data?.session.bot_id, selectedBotId]
+  );
+
+  // Strictly only models from configured providers with auto-detected models
+  const modelOptions = useMemo(() => {
+    const out: { provider: string; model: string; label: string }[] = [];
+    for (const p of providers) {
+      if (!p.configured) continue;
+      for (const m of p.models ?? []) {
+        out.push({
+          provider: p.name,
+          model: m.id,
+          label: `${p.display_name || p.name} / ${m.name || m.id}`,
+        });
+      }
+    }
+    return out;
+  }, [providers]);
+
+  // Keep selectedProvider/selectedModel valid against configured models
+  useEffect(() => {
+    if (modelOptions.length === 0) {
+      setSelectedProvider('');
+      setSelectedModel('');
+      return;
+    }
+    const stillValid = modelOptions.some(
+      (o) => o.provider === selectedProvider && o.model === selectedModel
+    );
+    if (!stillValid) {
+      const defMatch = modelOptions.find(
+        (o) => o.provider === defaults.provider && o.model === defaults.model
+      );
+      const pick = defMatch ?? modelOptions[0];
+      setSelectedProvider(pick.provider);
+      setSelectedModel(pick.model);
+    }
+  }, [modelOptions, defaults.provider, defaults.model, selectedProvider, selectedModel]);
+
+  // Connect EventSource for active session
+  useEffect(() => {
+    if (!activeSessionId) return;
+    setStreamContent('');
+    setStreamReasoning('');
+    setLiveTools([]);
+    setPendingApprovals([]);
+    setSwarmUpdates([]);
+    setTeamHandoffs([]);
+    setStreamError('');
+    setIsStreaming(false);
+
+    const es = new EventSource(`/api/sessions/${encodeURIComponent(activeSessionId)}/stream`);
+
+    es.addEventListener('avatar_state', (e) => {
+      const data = JSON.parse((e as MessageEvent).data) as { bot_id: string; state: AvatarState };
+      const key = data.bot_id || '__default__';
+      setAvatarStates((prev) => ({ ...prev, [key]: data.state }));
+      if (data.state === 'thinking' || data.state === 'answering') {
+        setIsStreaming(true);
+      }
+    });
+
+    es.addEventListener('reasoning_delta', (e) => {
+      const data = JSON.parse((e as MessageEvent).data) as { text: string };
+      setStreamReasoning((prev) => prev + data.text);
+      setIsStreaming(true);
+    });
+
+    es.addEventListener('content_delta', (e) => {
+      const data = JSON.parse((e as MessageEvent).data) as { text: string };
+      setStreamContent((prev) => prev + data.text);
+      setIsStreaming(true);
+    });
+
+    es.addEventListener('tool_start', (e) => {
+      const data = JSON.parse((e as MessageEvent).data) as { call_id: string; name: string; args: string };
+      setLiveTools((prev) => [...prev, { ...data, status: 'running' }]);
+    });
+
+    es.addEventListener('tool_end', (e) => {
+      const data = JSON.parse((e as MessageEvent).data) as LiveToolEvent;
+      setLiveTools((prev) =>
+        prev.map((t) => (t.call_id === data.call_id ? { ...t, result: data.result, status: data.status } : t))
+      );
+    });
+
+    es.addEventListener('approval_required', (e) => {
+      const data = JSON.parse((e as MessageEvent).data) as PendingApproval;
+      setPendingApprovals((prev) => [...prev, data]);
+    });
+
+    es.addEventListener('swarm_update', (e) => {
+      const data = JSON.parse((e as MessageEvent).data) as SwarmUpdate;
+      setSwarmUpdates((prev) => {
+        const idx = prev.findIndex((x) => x.trace_id === data.trace_id);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = data;
+          return next;
+        }
+        return [...prev, data];
+      });
+    });
+
+    es.addEventListener('team_handoff', (e) => {
+      const data = JSON.parse((e as MessageEvent).data) as TeamHandoff;
+      setTeamHandoffs((prev) => [...prev, data]);
+    });
+
+    es.addEventListener('message_saved', () => {
+      setIsStreaming(false);
+      setStreamContent('');
+      setStreamReasoning('');
+      setLiveTools([]);
+      setPendingApprovals([]);
+      qc.invalidateQueries({ queryKey: ['session', activeSessionId] });
+      qc.invalidateQueries({ queryKey: ['sessions'] });
+    });
+
+    es.addEventListener('error', (e) => {
+      if ((e as MessageEvent).data) {
+        const data = JSON.parse((e as MessageEvent).data) as { error: string };
+        setStreamError(data.error);
+        setIsStreaming(false);
+      }
+    });
+
+    return () => {
+      es.close();
+    };
+  }, [activeSessionId, qc]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [activeSessionQuery.data?.messages, streamContent, streamReasoning, liveTools, pendingApprovals]);
+
+  const handleCreateBot = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newBotId.trim()) return;
+    const created = await api.createBot({
+      id: newBotId.trim().toLowerCase().replace(/[^a-z0-9-_]/g, '-'),
+      name: newBotName.trim() || newBotId.trim(),
+      soul: newBotSoul.trim() || undefined,
+    });
+    setCreatingBot(false);
+    setNewBotId('');
+    setNewBotName('');
+    setNewBotSoul('');
+    setSelectedBotId(created.id);
+    await qc.invalidateQueries({ queryKey: ['bots'] });
+  };
+
+  const handleStartNewSession = async (botId?: string) => {
+    const targetBot = botId ?? selectedBotId;
+    const sess = await api.createSession({
+      bot_id: targetBot || undefined,
+      kind: 'bot_chat',
+      title: 'New Session',
+    });
+    setActiveSessionId(sess.id);
+    await qc.invalidateQueries({ queryKey: ['sessions'] });
+  };
+
+  const handleSend = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const text = input.trim();
+    if (!text) return;
+    if (!selectedProvider || !selectedModel) {
+      setSettingsOpen(true);
+      return;
+    }
+
+    let sid = activeSessionId;
+    if (!sid) {
+      const sess = await api.createSession({
+        bot_id: selectedBotId || undefined,
+        kind: 'bot_chat',
+        title: text.slice(0, 50),
+      });
+      sid = sess.id;
+      setActiveSessionId(sid);
+      await qc.invalidateQueries({ queryKey: ['sessions'] });
+    }
+
+    setInput('');
+    setStreamError('');
+    setStreamContent('');
+    setStreamReasoning('');
+    await api.sendMessage(sid, {
+      content: text,
+      provider: selectedProvider,
+      model: selectedModel,
+    });
+    await qc.invalidateQueries({ queryKey: ['session', sid] });
+  };
+
+  const handleApproval = async (approvalId: string, approved: boolean) => {
+    await api.resolveApproval(approvalId, approved);
+    setPendingApprovals((prev) => prev.filter((a) => a.approval_id !== approvalId));
+  };
+
+  const messages: Message[] = activeSessionQuery.data?.messages ?? [];
+  const activeAvatarState = avatarStates[activeBot?.id || '__default__'] || 'idle';
+
+  return (
+    <div className="relative flex h-full w-full flex-col overflow-hidden bg-[var(--bg)] text-[var(--ink)]">
+      {lavaMode && <LavaFloorBackground />}
+
+      {/* Custom Integrated Titlebar (for frameless native desktop window) */}
+      {isDesktop && (
+        <div
+          onMouseDown={(e) => {
+            if (e.button === 0 && !(e.target as HTMLElement).closest('button')) {
+              window.tiamatStartDrag?.();
+            }
+          }}
+          onDoubleClick={(e) => {
+            if (!(e.target as HTMLElement).closest('button')) {
+              window.tiamatToggleMaximize?.();
+            }
+          }}
+          className="relative z-10 flex h-9 shrink-0 select-none items-center justify-between border-b border-[var(--border)] bg-[var(--surface)]/85 px-3 backdrop-blur-sm"
+        >
+          <div className="flex items-center gap-2 pointer-events-none">
+            <img src="/logo.png" alt="Tiamat" className="h-4 w-4 object-contain" />
+            <span className="font-serif text-sm tracking-wide">Tiamat Harness</span>
+            {lavaMode && (
+              <span className="rounded-full bg-orange-500/20 px-1.5 py-0.5 text-[10px] font-medium text-orange-600 dark:text-orange-400">
+                Volcanic Floor
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              onClick={() => window.tiamatMinimize?.()}
+              className="flex h-7 w-8 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] transition-colors cursor-pointer"
+              aria-label="Minimize"
+            >
+              <Minus className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => window.tiamatToggleMaximize?.()}
+              className="flex h-7 w-8 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] transition-colors cursor-pointer"
+              aria-label="Maximize"
+            >
+              <Square className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => window.tiamatClose?.()}
+              className="flex h-7 w-8 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-rose-500 hover:text-white transition-colors cursor-pointer"
+              aria-label="Close"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Main Workspace */}
+      <div className="relative z-10 flex flex-1 min-h-0 overflow-hidden">
+        {/* Collapsible Left Sidebar */}
+        {sidebarOpen && (
+          <aside className="flex w-72 shrink-0 flex-col border-r border-[var(--border)] bg-[var(--surface)]/70">
+            <div className="flex items-center justify-between px-4 py-3.5 border-b border-[var(--border)]">
+              <div className="flex items-center gap-2.5">
+                <img src="/logo.png" alt="Tiamat Harness" className="h-7 w-7 object-contain" />
+                <span className="font-serif text-xl tracking-tight">Tiamat</span>
+              </div>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(true)}
+                  className="rounded-lg p-1.5 text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] cursor-pointer"
+                  title="Settings & API Providers"
+                >
+                  <Settings className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleToggleTheme}
+                  className="rounded-lg p-1.5 text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] cursor-pointer"
+                  title="Toggle theme"
+                >
+                  {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSidebarOpen(false)}
+                  className="rounded-lg p-1.5 text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] cursor-pointer"
+                  title="Collapse sidebar"
+                >
+                  <PanelLeftClose className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Sidebar Tabs */}
+            <div className="grid grid-cols-3 gap-1 p-2 border-b border-[var(--border)] text-xs">
+              {(
+                [
+                  { id: 'bots', label: 'Bots', icon: Bot },
+                  { id: 'teams', label: 'Teams', icon: Users },
+                  { id: 'sessions', label: 'Sessions', icon: MessageSquare },
+                ] as const
+              ).map(({ id, label, icon: Icon }) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setSidebarTab(id)}
+                  className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-medium transition-colors cursor-pointer ${
+                    sidebarTab === id
+                      ? 'bg-[var(--surface-subtle)] text-[var(--ink)]'
+                      : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {/* Sidebar Content */}
+            <div className="flex-1 overflow-y-auto p-3 space-y-1.5">
+              {sidebarTab === 'bots' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setCreatingBot(true)}
+                    className="mb-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-[var(--border)] py-2 text-xs font-medium text-[var(--ink-muted)] hover:border-[var(--ink)] hover:text-[var(--ink)] transition-colors cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> New Bot
+                  </button>
+                  {bots.length === 0 && (
+                    <p className="px-2 py-6 text-center text-xs text-[var(--ink-muted)]">
+                      No bots yet. Create your first persistent bot to begin.
+                    </p>
+                  )}
+                  {bots.map((b) => {
+                    const st = avatarStates[b.id] || 'idle';
+                    const selected = selectedBotId === b.id;
+                    return (
+                      <div
+                        key={b.id}
+                        onClick={() => setSelectedBotId(b.id)}
+                        className={`group flex items-center gap-2.5 rounded-xl px-2.5 py-2 cursor-pointer transition-colors ${
+                          selected ? 'bg-[var(--surface-subtle)]' : 'hover:bg-[var(--surface-subtle)]/60'
+                        }`}
+                      >
+                        <ProceduralAvatar
+                          botId={b.id}
+                          palette={b.config.avatar?.palette}
+                          head={b.config.avatar?.head}
+                          eyes={b.config.avatar?.eyes}
+                          state={st}
+                          size={32}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-sm font-medium">{b.config.name}</span>
+                            {b.config.discord?.enabled && (
+                              <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 dark:text-indigo-300">
+                                Discord
+                              </span>
+                            )}
+                          </div>
+                          <div className="truncate font-mono text-[11px] text-[var(--ink-muted)]">{b.id}</div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            setStudioBot(b);
+                          }}
+                          title="Open Bot Studio"
+                          className="opacity-0 group-hover:opacity-100 rounded-lg p-1.5 text-[var(--ink-muted)] hover:bg-[var(--surface)] hover:text-[var(--ink)] transition-opacity cursor-pointer"
+                        >
+                          <SlidersHorizontal className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            handleStartNewSession(b.id);
+                          }}
+                          title="New chat with this bot"
+                          className="opacity-0 group-hover:opacity-100 rounded-lg p-1.5 text-[var(--ink-muted)] hover:bg-[var(--surface)] hover:text-[var(--ink)] transition-opacity cursor-pointer"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            if (window.confirm(`Delete bot "${b.config.name}"? This removes ~/.tiamat/bots/${b.id}.`)) {
+                              handleDeleteBot(b.id);
+                            }
+                          }}
+                          title="Delete bot"
+                          className="opacity-0 group-hover:opacity-100 rounded-lg p-1.5 text-[var(--ink-muted)] hover:bg-[var(--surface)] hover:text-rose-500 transition-opacity cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </>
+              )}
+
+              {sidebarTab === 'teams' && (
+                <>
+                  <button
+                    type="button"
+                    disabled={bots.length < 2}
+                    onClick={async () => {
+                      if (bots.length < 2) return;
+                      const id = `team-${Date.now().toString(36)}`;
+                      await api.upsertTeam({
+                        id,
+                        name: `Team ${teams.length + 1}`,
+                        mode: 'leader',
+                        leader_bot_id: bots[0].id,
+                        member_bot_ids: bots.slice(0, 3).map((b) => b.id),
+                      });
+                      qc.invalidateQueries({ queryKey: ['teams'] });
+                    }}
+                    className="mb-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-[var(--border)] py-2 text-xs font-medium text-[var(--ink-muted)] hover:border-[var(--ink)] hover:text-[var(--ink)] disabled:opacity-40 transition-colors cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> New Team (2+ bots)
+                  </button>
+                  {teams.length === 0 && (
+                    <p className="px-2 py-6 text-center text-xs text-[var(--ink-muted)]">
+                      Create at least 2 bots to form a collaborative Team.
+                    </p>
+                  )}
+                  {teams.map((t) => (
+                    <div
+                      key={t.id}
+                      onClick={async () => {
+                        const sess = await api.createSession({
+                          kind: 'team',
+                          team_id: t.id,
+                          title: t.name,
+                        });
+                        setActiveSessionId(sess.id);
+                        qc.invalidateQueries({ queryKey: ['sessions'] });
+                      }}
+                      className="group flex items-center gap-2.5 rounded-xl px-2.5 py-2 cursor-pointer hover:bg-[var(--surface-subtle)]/70 transition-colors"
+                    >
+                      <Users className="h-4 w-4 shrink-0 text-[var(--ink-muted)]" />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-sm font-medium">{t.name}</div>
+                        <div className="truncate font-mono text-[10px] text-[var(--ink-muted)]">
+                          {t.mode} · {t.member_bot_ids.length} bots
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </>
+              )}
+
+              {sidebarTab === 'sessions' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleStartNewSession()}
+                    className="mb-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-[var(--border)] py-2 text-xs font-medium text-[var(--ink-muted)] hover:border-[var(--ink)] hover:text-[var(--ink)] transition-colors cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> New Session
+                  </button>
+                  {sessions.map((s) => (
+                    <div
+                      key={s.id}
+                      onClick={() => setActiveSessionId(s.id)}
+                      className={`group flex items-center gap-2 rounded-xl px-2.5 py-2 cursor-pointer transition-colors ${
+                        activeSessionId === s.id
+                          ? 'bg-[var(--surface-subtle)]'
+                          : 'hover:bg-[var(--surface-subtle)]/60'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-xs font-medium">{s.title || 'Untitled'}</span>
+                          {s.kind === 'discord' && (
+                            <span className="rounded bg-indigo-500/15 px-1 py-0.5 text-[9px] font-medium text-indigo-600 dark:text-indigo-300">
+                              Discord
+                            </span>
+                          )}
+                          {s.kind === 'heartbeat' && (
+                            <span className="rounded bg-emerald-500/15 px-1 py-0.5 text-[9px] font-medium text-emerald-700 dark:text-emerald-300">
+                              Cron
+                            </span>
+                          )}
+                        </div>
+                        <div className="truncate font-mono text-[10px] text-[var(--ink-muted)]">
+                          {s.bot_id || 'default'}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async (ev) => {
+                          ev.stopPropagation();
+                          await api.deleteSession(s.id);
+                          if (activeSessionId === s.id) setActiveSessionId('');
+                          qc.invalidateQueries({ queryKey: ['sessions'] });
+                        }}
+                        className="opacity-0 group-hover:opacity-100 rounded p-1 text-[var(--ink-muted)] hover:text-rose-500 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </>
+              )}
+            </div>
+          </aside>
+        )}
+
+        {/* Main Center Stage */}
+        <main className="flex flex-1 flex-col min-w-0">
+          {/* Top Bar */}
+          <header className="flex items-center justify-between border-b border-[var(--border)] px-5 py-3 bg-[var(--bg)]/80 backdrop-blur-sm">
+            <div className="flex items-center gap-3">
+              {!sidebarOpen && (
+                <button
+                  type="button"
+                  onClick={() => setSidebarOpen(true)}
+                  className="rounded-lg p-1.5 text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] cursor-pointer"
+                >
+                  <PanelLeftOpen className="h-4 w-4" />
+                </button>
+              )}
+              {activeBot ? (
+                <ProceduralAvatar
+                  botId={activeBot.id}
+                  palette={activeBot.config.avatar?.palette}
+                  head={activeBot.config.avatar?.head}
+                  eyes={activeBot.config.avatar?.eyes}
+                  state={activeAvatarState}
+                  size={34}
+                />
+              ) : (
+                <img src="/logo.png" alt="Tiamat Harness" className="h-8 w-8 object-contain" />
+              )}
+              <div>
+                <h1 className="font-serif text-xl leading-tight">
+                  {activeBot ? activeBot.config.name : 'Tiamat Harness'}
+                </h1>
+                <p className="text-[11px] text-[var(--ink-muted)]">
+                  {activeAvatarState === 'idle' ? 'Ready' : activeAvatarState}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {activeBot && (
+                <button
+                  type="button"
+                  onClick={() => setStudioBot(activeBot)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer"
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" /> Bot Studio
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer"
+              >
+                <Settings className="h-3.5 w-3.5" /> Settings
+              </button>
+              <button
+                type="button"
+                onClick={() => handleStartNewSession()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5" /> New Chat
+              </button>
+            </div>
+          </header>
+
+          {/* Editorial Reading Column */}
+          <div className="flex-1 overflow-y-auto px-4 py-8">
+            <div className="mx-auto max-w-3xl space-y-6">
+              {messages.length === 0 && !isStreaming && (
+                <div className="py-20 text-center space-y-4">
+                  <div className="flex justify-center">
+                    {activeBot ? (
+                      <ProceduralAvatar
+                        botId={activeBot.id}
+                        palette={activeBot.config.avatar?.palette}
+                        head={activeBot.config.avatar?.head}
+                        eyes={activeBot.config.avatar?.eyes}
+                        state={activeAvatarState}
+                        size={72}
+                      />
+                    ) : (
+                      <img src="/logo.png" alt="Tiamat Harness" className="h-20 w-20 object-contain" />
+                    )}
+                  </div>
+                  <h2 className="font-serif text-3xl">
+                    {activeBot ? `Chat with ${activeBot.config.name}` : 'Welcome to Tiamat Harness'}
+                  </h2>
+                  <p className="mx-auto max-w-md text-sm text-[var(--ink-muted)] leading-relaxed">
+                    Calm, local-first multi-agent workspace. Configure an API provider in Settings to
+                    auto-detect your models, then start chatting.
+                  </p>
+                  {modelOptions.length === 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSettingsOpen(true)}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--ink)] px-4 py-2 text-xs font-medium text-[var(--bg)] hover:opacity-90 cursor-pointer"
+                    >
+                      <Settings className="h-3.5 w-3.5" /> Configure API Provider
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {messages
+                .filter((m) => m.role !== 'tool')
+                .map((m) => (
+                  <div
+                    key={m.id}
+                    className={m.role === 'user' ? 'flex justify-end' : 'flex items-start gap-3.5'}
+                  >
+                    {m.role === 'assistant' && (
+                      <ProceduralAvatar
+                        botId={m.author_name || activeBot?.id || 'tiamat'}
+                        palette={activeBot?.config.avatar?.palette}
+                        head={activeBot?.config.avatar?.head}
+                        eyes={activeBot?.config.avatar?.eyes}
+                        state="idle"
+                        size={32}
+                        className="mt-0.5"
+                      />
+                    )}
+                    <div
+                      className={
+                        m.role === 'user'
+                          ? 'max-w-[80%] rounded-2xl bg-[var(--surface-subtle)] px-4 py-3 text-sm leading-relaxed'
+                          : 'min-w-0 flex-1'
+                      }
+                    >
+                      {m.role === 'assistant' && m.reasoning && <ReasoningCard reasoning={m.reasoning} />}
+                      <div className="tiamat-prose text-[15px]">
+                        <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+
+              {/* Live Streaming Turn */}
+              {(isStreaming || streamContent || streamReasoning || liveTools.length > 0 || pendingApprovals.length > 0) && (
+                <div className="flex items-start gap-3.5">
+                  <ProceduralAvatar
+                    botId={activeBot?.id || 'tiamat'}
+                    palette={activeBot?.config.avatar?.palette}
+                    head={activeBot?.config.avatar?.head}
+                    eyes={activeBot?.config.avatar?.eyes}
+                    state={activeAvatarState}
+                    size={32}
+                    className="mt-0.5"
+                  />
+                  <div className="min-w-0 flex-1">
+                    {streamReasoning && <ReasoningCard reasoning={streamReasoning} streaming={isStreaming} />}
+                    {teamHandoffs.map((h, i) => (
+                      <TeamHandoffCard key={i} handoff={h} />
+                    ))}
+                    {swarmUpdates.length > 0 && <SwarmTreeCard items={swarmUpdates} />}
+                    {liveTools.map((t) => (
+                      <ToolCallCard key={t.call_id} tool={t} />
+                    ))}
+                    {pendingApprovals.map((a) => (
+                      <ApprovalGateCard key={a.approval_id} approval={a} onDecision={handleApproval} />
+                    ))}
+                    {streamContent && (
+                      <div className="tiamat-prose text-[15px]">
+                        <ReactMarkdown remarkPlugins={[remarkGfm]}>{streamContent}</ReactMarkdown>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {streamError && (
+                <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-300">
+                  {streamError}
+                </div>
+              )}
+
+              <div ref={bottomRef} />
+            </div>
+          </div>
+
+          {/* Floating Pill Composer */}
+          <div className="px-4 pb-5 pt-2">
+            <form
+              onSubmit={handleSend}
+              className="mx-auto max-w-3xl rounded-3xl border border-[var(--border)] bg-[var(--surface)] shadow-sm transition-shadow focus-within:shadow-md"
+            >
+              <textarea
+                rows={2}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    handleSend();
+                  }
+                }}
+                placeholder={
+                  modelOptions.length === 0
+                    ? 'Configure an API provider in Settings to begin…'
+                    : activeBot
+                    ? `Message ${activeBot.config.name}…`
+                    : 'Ask Tiamat anything…'
+                }
+                className="w-full resize-none bg-transparent px-5 pt-4 pb-2 text-sm text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+              />
+              <div className="flex items-center justify-between px-4 pb-3 pt-1">
+                <div className="flex items-center gap-2 text-xs text-[var(--ink-muted)]">
+                  {modelOptions.length > 0 ? (
+                    <select
+                      value={`${selectedProvider}::${selectedModel}`}
+                      onChange={(e) => {
+                        const [p, m] = e.target.value.split('::');
+                        setSelectedProvider(p);
+                        setSelectedModel(m);
+                      }}
+                      className="max-w-[260px] truncate rounded-full border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink)] focus:outline-none"
+                    >
+                      {modelOptions.map((o) => (
+                        <option key={`${o.provider}::${o.model}`} value={`${o.provider}::${o.model}`}>
+                          {o.label}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setSettingsOpen(true)}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 cursor-pointer"
+                    >
+                      <Settings className="h-3 w-3" /> No models configured — Open Settings
+                    </button>
+                  )}
+                  <span className="inline-flex items-center gap-1 rounded-full bg-[var(--surface-subtle)] px-2.5 py-1 text-[11px]">
+                    <Wrench className="h-3 w-3" />
+                    {mcpToolsQuery.data?.tools.length ?? 0} tools
+                  </span>
+                </div>
+                <button
+                  type="submit"
+                  disabled={!input.trim() || modelOptions.length === 0}
+                  className="flex h-8 w-8 items-center justify-center rounded-full bg-[var(--ink)] text-[var(--bg)] hover:opacity-90 disabled:opacity-30 transition-opacity cursor-pointer"
+                  aria-label="Send message"
+                >
+                  <ArrowUp className="h-4 w-4" />
+                </button>
+              </div>
+            </form>
+          </div>
+        </main>
+      </div>
+
+      {/* Volcanic Floor Easter Egg Toast */}
+      {lavaToast && (
+        <div className="fixed bottom-6 right-6 z-50 rounded-2xl border border-orange-500/40 bg-[var(--surface)] px-4 py-2.5 text-xs font-medium shadow-xl flex items-center gap-2">
+          <img src="/logo.png" alt="Tiamat" className="h-5 w-5 object-contain" />
+          <span>{lavaToast}</span>
+        </div>
+      )}
+
+      {/* Create Bot Modal */}
+      {creatingBot && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-[1px] p-4">
+          <form
+            onSubmit={handleCreateBot}
+            className="w-full max-w-md rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-6 shadow-xl space-y-4"
+          >
+            <h3 className="font-serif text-2xl">Create Persistent Bot</h3>
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-[var(--ink-muted)]">Bot ID (folder name)</label>
+              <input
+                required
+                value={newBotId}
+                onChange={(e) => setNewBotId(e.target.value)}
+                placeholder="researcher-01"
+                className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 font-mono text-sm focus:outline-none"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-[var(--ink-muted)]">Display Name</label>
+              <input
+                value={newBotName}
+                onChange={(e) => setNewBotName(e.target.value)}
+                placeholder="Researcher"
+                className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm focus:outline-none"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-[var(--ink-muted)]">SOUL.md (optional)</label>
+              <textarea
+                rows={3}
+                value={newBotSoul}
+                onChange={(e) => setNewBotSoul(e.target.value)}
+                placeholder="Calm, analytical researcher who cites every claim."
+                className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm focus:outline-none"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setCreatingBot(false)}
+                className="rounded-xl border border-[var(--border)] px-4 py-2 text-xs font-medium cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="rounded-xl bg-[var(--ink)] text-[var(--bg)] px-4 py-2 text-xs font-medium cursor-pointer"
+              >
+                Create Bot
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Bot Studio Drawer */}
+      <BotStudioDrawer
+        bot={studioBot}
+        onClose={() => setStudioBot(null)}
+        onUpdated={(updated) => {
+          setStudioBot(updated);
+          qc.invalidateQueries({ queryKey: ['bots'] });
+        }}
+        onDeleted={(deletedId) => {
+          if (selectedBotId === deletedId) setSelectedBotId('');
+          setStudioBot(null);
+          qc.invalidateQueries({ queryKey: ['bots'] });
+        }}
+      />
+
+      {/* Settings & API Providers Modal */}
+      <SettingsModal
+        open={settingsOpen}
+        providers={providers}
+        defaults={defaults}
+        onClose={() => setSettingsOpen(false)}
+        onChanged={() => qc.invalidateQueries({ queryKey: ['providers'] })}
+      />
+    </div>
+  );
+}

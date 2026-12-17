@@ -1,0 +1,126 @@
+export type AvatarPalette =
+  | 'warm_sage'
+  | 'slate_mist'
+  | 'soft_terracotta'
+  | 'muted_lavender'
+  | 'sand_ochre'
+  | 'dusty_rose'
+  | 'muted_teal'
+  | 'tiamat_crimson'
+  | 'warm_pebble'
+  | 'moss_olive';
+
+export type AvatarHead = 'horned' | 'crowned' | 'frilled' | 'wyrm' | 'hatchling';
+
+export type AvatarEyes =
+  | 'dots'
+  | 'arcs'
+  | 'pills'
+  | 'stars'
+  | 'halfmoons'
+  | 'hearts'
+  | 'wink'
+  | 'cat';
+
+export type AvatarState = 'idle' | 'thinking' | 'answering' | 'error';
+
+export interface BotConfig {
+  id: string;
+  name: string;
+  provider?: string;
+  model?: string;
+  avatar: {
+    palette?: AvatarPalette | string;
+    head?: AvatarHead | string;
+    eyes?: AvatarEyes | string;
+  };
+  mcp_allowlist?: string[];
+  discord?: {
+    enabled?: boolean;
+    muted?: boolean;
+  };
+}
+
+export interface BotSnapshot {
+  id: string;
+  config: BotConfig;
+  soul: string;
+  heartbeat: string;
+  memory: string;
+  skills: string;
+  updated_at: string;
+}
+
+export interface Session {
+  id: string;
+  kind: 'bot_chat' | 'heartbeat' | 'discord' | 'team';
+  bot_id?: string;
+  team_id?: string;
+  external_id?: string;
+  title: string;
+  parent_session_id?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Message {
+  id: string;
+  session_id: string;
+  role: 'user' | 'assistant' | 'tool' | 'system';
+  author_name?: string;
+  content: string;
+  reasoning?: string;
+  tool_calls_json?: string;
+  tool_call_id?: string;
+  created_at: string;
+}
+
+export interface ProviderConfig {
+  name: string;
+  display_name: string;
+  protocol: string;
+  base_url: string;
+  api_key_env?: string;
+  needs_api_key: boolean;
+  has_key: boolean;
+  enabled: boolean;
+  configured: boolean;
+  models: { id: string; name?: string }[];
+}
+
+export interface PendingApproval {
+  approval_id: string;
+  tool_name: string;
+  args: unknown;
+  bot_id?: string;
+}
+
+export interface LiveToolEvent {
+  call_id: string;
+  name: string;
+  args: string;
+  result?: string;
+  status: 'running' | 'ok' | 'error' | 'denied';
+}
+
+export interface SwarmUpdate {
+  trace_id: string;
+  role: string;
+  status: string;
+  summary?: string;
+}
+
+export interface TeamHandoff {
+  from_bot: string;
+  to_bot: string;
+  brief: string;
+}
+
+export interface TeamConfig {
+  id: string;
+  name: string;
+  mode: 'leader' | 'leaderless';
+  leader_bot_id?: string;
+  member_bot_ids: string[];
+  max_turns?: number;
+}

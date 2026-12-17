@@ -1,0 +1,1174 @@
+package server
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+
+	"tiamat-harness/internal/bot"
+	"tiamat-harness/internal/config"
+	"tiamat-harness/internal/harness"
+	"tiamat-harness/internal/mcp"
+	"tiamat-harness/internal/provider"
+	"tiamat-harness/internal/store"
+	"tiamat-harness/internal/team"
+)
+
+// Server wires the Chi HTTP router, SQLite store, provider registry, bots, MCP manager, and SSE hub.
+type Server struct {
+	cfg       *config.Config
+	store     *store.Store
+	providers *provider.Registry
+	bots      *bot.Manager
+	mcp       *mcp.Manager
+	teams     *team.Engine
+	harness   *harness.Harness
+	hub       *Hub
+	frontend  fs.FS
+	router    chi.Router
+}
+
+func New(cfg *config.Config, st *store.Store, prov *provider.Registry) *Server {
+	s := &Server{
+		cfg:       cfg,
+		store:     st,
+		providers: prov,
+		hub:       NewHub(),
+	}
+	s.router = s.buildRouter()
+	return s
+}
+
+func (s *Server) SetBots(bm *bot.Manager) {
+	s.bots = bm
+	if s.mcp != nil && bm != nil {
+		s.mcp.SetBotAllowlistFunc(func(botID string) []string {
+			if rt, ok := bm.Get(botID); ok {
+				return rt.Snapshot().Config.MCPAllowlist
+			}
+			return nil
+		})
+	}
+}
+
+func (s *Server) SetMCP(mm *mcp.Manager) {
+	s.mcp = mm
+	if mm != nil {
+		mm.SetOnApprovalRequired(func(req mcp.ApprovalRequest) {
+			s.hub.Publish(req.SessionID, Event{
+				Type: "approval_required",
+				Data: map[string]any{
+					"approval_id": req.ID,
+					"tool_name":   req.ToolName,
+					"args":        json.RawMessage(req.Args),
+					"bot_id":      req.BotID,
+				},
+			})
+		})
+		if s.bots != nil {
+			mm.SetBotAllowlistFunc(func(botID string) []string {
+				if rt, ok := s.bots.Get(botID); ok {
+					return rt.Snapshot().Config.MCPAllowlist
+				}
+				return nil
+			})
+		}
+	}
+}
+
+func (s *Server) SetTeams(te *team.Engine) {
+	s.teams = te
+}
+
+func (s *Server) SetHarness(h *harness.Harness) {
+	s.harness = h
+}
+
+func (s *Server) SetFrontend(dist fs.FS) {
+	s.frontend = dist
+	s.router = s.buildRouter()
+}
+
+func (s *Server) Router() http.Handler {
+	return s.router
+}
+
+func (s *Server) Hub() *Hub {
+	return s.hub
+}
+
+// RunHeadlessTurn creates a headless session (e.g. for cron heartbeats) and executes one full agentic turn.
+func (s *Server) RunHeadlessTurn(ctx context.Context, botID, kind, title, prompt string) (store.Session, error) {
+	if kind == "" {
+		kind = "heartbeat"
+	}
+	if title == "" {
+		title = "Heartbeat"
+	}
+	sess, err := s.store.CreateSession(ctx, store.Session{
+		Kind:  kind,
+		BotID: botID,
+		Title: title,
+	})
+	if err != nil {
+		return store.Session{}, err
+	}
+	if _, err := s.store.AppendMessage(ctx, store.Message{
+		SessionID:  sess.ID,
+		Role:       "user",
+		AuthorName: "system",
+		Content:    prompt,
+	}); err != nil {
+		return sess, err
+	}
+	s.runLLMTurn(ctx, sess, postMessageRequest{Content: prompt})
+	return sess, nil
+}
+
+func (s *Server) buildRouter() chi.Router {
+	r := chi.NewRouter()
+	r.Use(middleware.RequestID)
+	r.Use(middleware.RealIP)
+	r.Use(middleware.Recoverer)
+	r.Use(corsMiddleware)
+
+	r.Route("/api", func(r chi.Router) {
+		r.Get("/health", s.handleHealth)
+		r.Get("/config", s.handleGetConfig)
+		r.Put("/config/defaults", s.handleUpdateDefaults)
+		r.Get("/providers", s.handleListProviders)
+		r.Put("/providers/{name}", s.handleUpdateProvider)
+		r.Post("/providers/{name}/detect", s.handleDetectProviderModels)
+
+		// Bots
+		r.Get("/bots", s.handleListBots)
+		r.Post("/bots", s.handleCreateBot)
+		r.Get("/bots/{id}", s.handleGetBot)
+		r.Put("/bots/{id}/files/{filename}", s.handleUpdateBotFile)
+		r.Delete("/bots/{id}", s.handleDeleteBot)
+
+		// MCP & HITL Approvals
+		r.Get("/mcp/servers", s.handleListMCPServers)
+		r.Get("/mcp/tools", s.handleListMCPTools)
+		r.Post("/approvals/{id}", s.handleResolveApproval)
+
+		// Teams
+		r.Get("/teams", s.handleListTeams)
+		r.Post("/teams", s.handleUpsertTeam)
+		r.Delete("/teams/{id}", s.handleDeleteTeam)
+		r.Get("/sessions/{id}/scratchpad", s.handleListScratchpad)
+
+		// Harness: Cost Ledger, Session Forking, Memory Consolidation
+		r.Get("/ledger", s.handleCostLedger)
+		r.Post("/sessions/{id}/fork", s.handleForkSession)
+		r.Post("/bots/{id}/consolidate-memory", s.handleConsolidateMemory)
+
+		// Sessions & Streaming
+		r.Get("/sessions", s.handleListSessions)
+		r.Post("/sessions", s.handleCreateSession)
+		r.Get("/sessions/{id}", s.handleGetSession)
+		r.Delete("/sessions/{id}", s.handleDeleteSession)
+		r.Get("/sessions/{id}/traces", s.handleListTraces)
+		r.Post("/sessions/{id}/messages", s.handlePostMessage)
+		r.Get("/sessions/{id}/stream", s.handleSessionStream)
+	})
+
+	if s.frontend != nil {
+		fileServer := http.FileServer(http.FS(s.frontend))
+		r.NotFound(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				writeError(w, http.StatusNotFound, "not found")
+				return
+			}
+			clean := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+			if clean != "" {
+				if f, err := s.frontend.Open(clean); err == nil {
+					f.Close()
+					fileServer.ServeHTTP(w, r)
+					return
+				}
+			}
+			// SPA fallback to index.html
+			r2 := r.Clone(r.Context())
+			r2.URL.Path = "/"
+			fileServer.ServeHTTP(w, r2)
+		})
+	}
+
+	return r
+}
+
+func corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "ok",
+		"time":   time.Now().UTC(),
+	})
+}
+
+type providerDTO struct {
+	Name        string               `json:"name"`
+	DisplayName string               `json:"display_name"`
+	Protocol    string               `json:"protocol"`
+	BaseURL     string               `json:"base_url"`
+	APIKeyEnv   string               `json:"api_key_env,omitempty"`
+	NeedsAPIKey bool                 `json:"needs_api_key"`
+	HasKey      bool                 `json:"has_key"`
+	Enabled     bool                 `json:"enabled"`
+	Configured  bool                 `json:"configured"`
+	Models      []config.ModelConfig `json:"models"`
+}
+
+func toProviderDTOs(list []config.ProviderConfig) []providerDTO {
+	out := make([]providerDTO, 0, len(list))
+	for _, p := range list {
+		disp := p.DisplayName
+		if disp == "" {
+			disp = p.Name
+		}
+		models := p.Models
+		if models == nil {
+			models = []config.ModelConfig{}
+		}
+		out = append(out, providerDTO{
+			Name:        p.Name,
+			DisplayName: disp,
+			Protocol:    p.Protocol,
+			BaseURL:     p.BaseURL,
+			APIKeyEnv:   p.APIKeyEnv,
+			NeedsAPIKey: p.NeedsAPIKey(),
+			HasKey:      p.ResolveAPIKey() != "",
+			Enabled:     p.Enabled,
+			Configured:  p.IsConfigured(),
+			Models:      models,
+		})
+	}
+	return out
+}
+
+func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"defaults":  s.cfg.Defaults,
+		"providers": toProviderDTOs(s.cfg.Providers),
+	})
+}
+
+func (s *Server) handleListProviders(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"providers": toProviderDTOs(s.cfg.Providers),
+		"defaults":  s.cfg.Defaults,
+	})
+}
+
+func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	pc, ok := s.cfg.FindProvider(name)
+	if !ok {
+		writeError(w, http.StatusNotFound, "provider not found")
+		return
+	}
+
+	var body struct {
+		APIKey   string `json:"api_key"`
+		BaseURL  string `json:"base_url"`
+		ClearKey bool   `json:"clear_key"`
+		Enabled  *bool  `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	if strings.TrimSpace(body.BaseURL) != "" {
+		pc.BaseURL = strings.TrimSpace(body.BaseURL)
+	}
+	if body.ClearKey {
+		pc.APIKey = ""
+		pc.Enabled = false
+		pc.Models = nil
+		s.cfg.UpsertProvider(pc)
+		if s.cfg.Defaults.Provider == pc.Name {
+			s.cfg.Defaults.Provider = ""
+			s.cfg.Defaults.Model = ""
+			s.providers.SetDefaults("", "")
+		}
+		_ = s.providers.Register(pc)
+		_ = config.Save(s.cfg)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"provider": toProviderDTOs([]config.ProviderConfig{pc})[0],
+			"defaults": s.cfg.Defaults,
+		})
+		return
+	}
+	if strings.TrimSpace(body.APIKey) != "" {
+		pc.APIKey = strings.TrimSpace(body.APIKey)
+	}
+	if body.Enabled != nil {
+		pc.Enabled = *body.Enabled
+	} else {
+		pc.Enabled = true
+	}
+
+	models, err := provider.DetectModels(r.Context(), pc)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "Model auto-detection failed: "+err.Error())
+		return
+	}
+	pc.Models = models
+	pc.Enabled = true
+	s.cfg.UpsertProvider(pc)
+
+	if err := s.providers.Register(pc); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	// Auto-select default model if none is currently configured.
+	if s.cfg.Defaults.Provider == "" || s.cfg.Defaults.Model == "" {
+		s.cfg.Defaults.Provider = pc.Name
+		s.cfg.Defaults.Model = models[0].ID
+		s.providers.SetDefaults(pc.Name, models[0].ID)
+	}
+	if err := config.Save(s.cfg); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"provider": toProviderDTOs([]config.ProviderConfig{pc})[0],
+		"defaults": s.cfg.Defaults,
+	})
+}
+
+func (s *Server) handleDetectProviderModels(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	pc, ok := s.cfg.FindProvider(name)
+	if !ok {
+		writeError(w, http.StatusNotFound, "provider not found")
+		return
+	}
+	models, err := provider.DetectModels(r.Context(), pc)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "Model auto-detection failed: "+err.Error())
+		return
+	}
+	pc.Models = models
+	pc.Enabled = true
+	s.cfg.UpsertProvider(pc)
+	_ = s.providers.Register(pc)
+	if s.cfg.Defaults.Provider == "" || s.cfg.Defaults.Model == "" {
+		s.cfg.Defaults.Provider = pc.Name
+		s.cfg.Defaults.Model = models[0].ID
+		s.providers.SetDefaults(pc.Name, models[0].ID)
+	}
+	_ = config.Save(s.cfg)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"provider": toProviderDTOs([]config.ProviderConfig{pc})[0],
+		"defaults": s.cfg.Defaults,
+	})
+}
+
+func (s *Server) handleUpdateDefaults(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Provider string `json:"provider"`
+		Model    string `json:"model"`
+		Theme    string `json:"theme"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if body.Provider != "" || body.Model != "" {
+		pc, ok := s.cfg.FindProvider(body.Provider)
+		if !ok || !pc.IsConfigured() {
+			writeError(w, http.StatusBadRequest, "selected provider is not configured")
+			return
+		}
+		if _, found := s.cfg.FindModel(body.Provider, body.Model); !found {
+			writeError(w, http.StatusBadRequest, "selected model is not in configured models for that provider")
+			return
+		}
+		s.cfg.Defaults.Provider = body.Provider
+		s.cfg.Defaults.Model = body.Model
+		s.providers.SetDefaults(body.Provider, body.Model)
+	}
+	if body.Theme == "light" || body.Theme == "dark" {
+		s.cfg.Defaults.Theme = body.Theme
+	}
+	if err := config.Save(s.cfg); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"defaults": s.cfg.Defaults})
+}
+
+func (s *Server) handleListBots(w http.ResponseWriter, r *http.Request) {
+	if s.bots == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"bots": []any{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"bots": s.bots.List()})
+}
+
+func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
+	if s.bots == nil {
+		writeError(w, http.StatusServiceUnavailable, "bot manager not initialized")
+		return
+	}
+	var in bot.CreateBotInput
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	rt, err := s.bots.CreateBot(in)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, rt.Snapshot())
+}
+
+func (s *Server) handleGetBot(w http.ResponseWriter, r *http.Request) {
+	if s.bots == nil {
+		writeError(w, http.StatusServiceUnavailable, "bot manager not initialized")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	rt, ok := s.bots.Get(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "bot not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, rt.Snapshot())
+}
+
+func (s *Server) handleUpdateBotFile(w http.ResponseWriter, r *http.Request) {
+	if s.bots == nil {
+		writeError(w, http.StatusServiceUnavailable, "bot manager not initialized")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	filename := chi.URLParam(r, "filename")
+	var body struct {
+		Content string `json:"content"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	rt, err := s.bots.UpdateFile(id, filename, body.Content)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rt.Snapshot())
+}
+
+func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
+	if s.bots == nil {
+		writeError(w, http.StatusServiceUnavailable, "bot manager not initialized")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	if err := s.bots.DeleteBot(id); err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleListMCPServers(w http.ResponseWriter, r *http.Request) {
+	if s.mcp == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"servers": []any{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"servers": s.mcp.ListServers()})
+}
+
+func (s *Server) handleListMCPTools(w http.ResponseWriter, r *http.Request) {
+	if s.mcp == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"tools": []any{}})
+		return
+	}
+	botID := r.URL.Query().Get("bot_id")
+	tools := s.mcp.ListTools(botID)
+	if tools == nil {
+		tools = []provider.ToolDefinition{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tools": tools})
+}
+
+func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
+	if s.mcp == nil {
+		writeError(w, http.StatusServiceUnavailable, "mcp manager not initialized")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	var body struct {
+		Approved bool `json:"approved"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if err := s.mcp.ResolveApproval(id, body.Approved); err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"approval_id": id, "approved": body.Approved})
+}
+
+func (s *Server) handleListTeams(w http.ResponseWriter, r *http.Request) {
+	if s.teams == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"teams": []any{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"teams": s.teams.List()})
+}
+
+func (s *Server) handleUpsertTeam(w http.ResponseWriter, r *http.Request) {
+	if s.teams == nil {
+		writeError(w, http.StatusServiceUnavailable, "team engine not initialized")
+		return
+	}
+	var cfg team.TeamConfig
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	saved, err := s.teams.Upsert(cfg)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, saved)
+}
+
+func (s *Server) handleDeleteTeam(w http.ResponseWriter, r *http.Request) {
+	if s.teams == nil {
+		writeError(w, http.StatusServiceUnavailable, "team engine not initialized")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	if err := s.teams.Delete(id); err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleListScratchpad(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	entries, err := s.store.ListScratchpad(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if entries == nil {
+		entries = []store.ScratchpadEntry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
+}
+
+func (s *Server) handleCostLedger(w http.ResponseWriter, r *http.Request) {
+	if s.harness == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"rows": []any{}})
+		return
+	}
+	rows, err := s.harness.CostLedger(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if rows == nil {
+		rows = []harness.LedgerRow{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rows": rows})
+}
+
+func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
+	if s.harness == nil {
+		writeError(w, http.StatusServiceUnavailable, "harness not initialized")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	var body struct {
+		UpToMessageID string `json:"up_to_message_id"`
+		Title         string `json:"title"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+	forked, err := s.harness.ForkSession(r.Context(), id, body.UpToMessageID, body.Title)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, forked)
+}
+
+func (s *Server) handleConsolidateMemory(w http.ResponseWriter, r *http.Request) {
+	if s.harness == nil {
+		writeError(w, http.StatusServiceUnavailable, "harness not initialized")
+		return
+	}
+	botID := chi.URLParam(r, "id")
+	archived, err := s.harness.ConsolidateMemory(r.Context(), botID, 50)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"bot_id": botID, "archived_count": archived})
+}
+
+func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	botID := r.URL.Query().Get("bot_id")
+	kind := r.URL.Query().Get("kind")
+	sessions, err := s.store.ListSessions(r.Context(), botID, kind)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if sessions == nil {
+		sessions = []store.Session{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+}
+
+type createSessionRequest struct {
+	Kind       string `json:"kind"`
+	BotID      string `json:"bot_id"`
+	TeamID     string `json:"team_id"`
+	ExternalID string `json:"external_id"`
+	Title      string `json:"title"`
+}
+
+func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	var req createSessionRequest
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+	}
+	if req.Kind == "" {
+		req.Kind = "bot_chat"
+	}
+	if req.Title == "" {
+		req.Title = "New Session"
+	}
+	sess, err := s.store.CreateSession(r.Context(), store.Session{
+		Kind:       req.Kind,
+		BotID:      req.BotID,
+		TeamID:     req.TeamID,
+		ExternalID: req.ExternalID,
+		Title:      req.Title,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, sess)
+}
+
+func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	msgs, err := s.store.ListMessages(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if msgs == nil {
+		msgs = []store.Message{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session":  sess,
+		"messages": msgs,
+	})
+}
+
+func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	err := s.store.DeleteSession(r.Context(), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleListTraces(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	traces, err := s.store.ListTraces(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if traces == nil {
+		traces = []store.Trace{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"traces": traces})
+}
+
+type postMessageRequest struct {
+	Content    string `json:"content"`
+	AuthorName string `json:"author_name,omitempty"`
+	Provider   string `json:"provider,omitempty"`
+	Model      string `json:"model,omitempty"`
+	System     string `json:"system,omitempty"`
+}
+
+func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
+	sessionID := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), sessionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	var req postMessageRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if strings.TrimSpace(req.Content) == "" {
+		writeError(w, http.StatusBadRequest, "content is required")
+		return
+	}
+
+	userMsg, err := s.store.AppendMessage(r.Context(), store.Message{
+		SessionID:  sessionID,
+		Role:       "user",
+		AuthorName: req.AuthorName,
+		Content:    req.Content,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if sess.Title == "" || sess.Title == "New Session" {
+		title := strings.TrimSpace(req.Content)
+		if len(title) > 60 {
+			title = title[:60] + "..."
+		}
+		_ = s.store.UpdateSessionTitle(r.Context(), sessionID, title)
+	}
+
+	wantsStream := r.URL.Query().Get("stream") == "true" || strings.Contains(r.Header.Get("Accept"), "text/event-stream")
+	if wantsStream {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		flusher, _ := w.(http.Flusher)
+
+		events, cancel := s.hub.Subscribe(sessionID)
+		defer cancel()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.runLLMTurn(r.Context(), sess, req)
+		}()
+
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case evt, ok := <-events:
+				if !ok {
+					return
+				}
+				_ = writeSSEEvent(w, flusher, evt)
+				if evt.Type == "message_saved" || evt.Type == "error" {
+					return
+				}
+			case <-done:
+				for {
+					select {
+					case evt, ok := <-events:
+						if !ok {
+							return
+						}
+						_ = writeSSEEvent(w, flusher, evt)
+					default:
+						return
+					}
+				}
+			}
+		}
+	}
+
+	go s.runLLMTurn(context.Background(), sess, req)
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"message": userMsg,
+	})
+}
+
+func (s *Server) handleSessionStream(w http.ResponseWriter, r *http.Request) {
+	sessionID := chi.URLParam(r, "id")
+	if _, err := s.store.GetSession(r.Context(), sessionID); errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	flusher, _ := w.(http.Flusher)
+
+	events, cancel := s.hub.Subscribe(sessionID)
+	defer cancel()
+
+	_, _ = fmt.Fprintf(w, ": connected session=%s\n\n", sessionID)
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	ticker := time.NewTicker(20 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+			_, _ = fmt.Fprint(w, ": keepalive\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		case evt, ok := <-events:
+			if !ok {
+				return
+			}
+			if err := writeSSEEvent(w, flusher, evt); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMessageRequest) {
+	if sess.Kind == "team" && sess.TeamID != "" && s.teams != nil {
+		if _, err := s.teams.RunTurn(ctx, sess, req.Content); err != nil {
+			s.hub.Publish(sess.ID, Event{Type: "error", Data: map[string]any{"error": err.Error()}})
+		}
+		return
+	}
+
+	botID := sess.BotID
+	emitAvatar := func(state string) {
+		s.hub.Publish(sess.ID, Event{
+			Type: "avatar_state",
+			Data: map[string]any{"bot_id": botID, "state": state},
+		})
+	}
+
+	provReq := req.Provider
+	modelReq := req.Model
+	systemPrompt := req.System
+
+	var tools []provider.ToolDefinition
+	if s.mcp != nil {
+		tools = s.mcp.ListTools(botID)
+	}
+
+	if s.bots != nil && botID != "" {
+		if rt, ok := s.bots.Get(botID); ok {
+			snap := rt.Snapshot()
+			if provReq == "" {
+				provReq = snap.Config.Provider
+			}
+			if modelReq == "" {
+				modelReq = snap.Config.Model
+			}
+			toolNames := make([]string, 0, len(tools))
+			for _, t := range tools {
+				toolNames = append(toolNames, t.Name)
+			}
+			compiled := rt.CompileSystemPrompt(bot.PromptOptions{
+				Channel:           sess.Kind,
+				ActiveTools:       toolNames,
+				ExtraInstructions: systemPrompt,
+			})
+			systemPrompt = compiled
+		}
+	}
+
+	client, provName, modelID, err := s.providers.Resolve(provReq, modelReq)
+	if err != nil {
+		emitAvatar("error")
+		s.hub.Publish(sess.ID, Event{Type: "error", Data: map[string]any{"error": err.Error()}})
+		return
+	}
+
+	const maxToolIterations = 10
+	for iter := 0; iter < maxToolIterations; iter++ {
+		history, err := s.store.ListMessages(ctx, sess.ID)
+		if err != nil {
+			emitAvatar("error")
+			s.hub.Publish(sess.ID, Event{Type: "error", Data: map[string]any{"error": err.Error()}})
+			return
+		}
+
+		chatMsgs := make([]provider.Message, 0, len(history))
+		for _, m := range history {
+			pm := provider.Message{
+				Role:       m.Role,
+				Content:    m.Content,
+				ToolCallID: m.ToolCallID,
+				Name:       m.AuthorName,
+			}
+			if m.ToolCallsJSON != "" {
+				_ = json.Unmarshal([]byte(m.ToolCallsJSON), &pm.ToolCalls)
+			}
+			chatMsgs = append(chatMsgs, pm)
+		}
+
+		if s.harness != nil {
+			ctxWindow := 128000
+			if mc, ok := s.cfg.FindModel(provName, modelID); ok && mc.ContextWindow > 0 {
+				ctxWindow = mc.ContextWindow
+			}
+			chatMsgs, _ = s.harness.CompactMessages(chatMsgs, ctxWindow, 8)
+		}
+
+		emitAvatar("thinking")
+		start := time.Now()
+
+		stream, err := client.StreamChat(ctx, provider.ChatRequest{
+			Model:    modelID,
+			System:   systemPrompt,
+			Messages: chatMsgs,
+			Tools:    tools,
+		})
+		if err != nil {
+			emitAvatar("error")
+			_, _ = s.store.InsertTrace(ctx, store.Trace{
+				SessionID:   sess.ID,
+				Kind:        "llm_call",
+				BotID:       botID,
+				Model:       modelID,
+				LatencyMs:   time.Since(start).Milliseconds(),
+				Status:      "error",
+				PayloadJSON: fmt.Sprintf(`{"error":%q}`, err.Error()),
+			})
+			s.hub.Publish(sess.ID, Event{Type: "error", Data: map[string]any{"error": err.Error()}})
+			return
+		}
+
+		var contentBuf strings.Builder
+		var reasoningBuf strings.Builder
+		var toolCalls []provider.ToolCall
+		var usage *provider.Usage
+		answering := false
+
+		for chunk := range stream {
+			if chunk.Err != nil {
+				emitAvatar("error")
+				_, _ = s.store.InsertTrace(ctx, store.Trace{
+					SessionID:   sess.ID,
+					Kind:        "llm_call",
+					BotID:       botID,
+					Model:       modelID,
+					LatencyMs:   time.Since(start).Milliseconds(),
+					Status:      "error",
+					PayloadJSON: fmt.Sprintf(`{"error":%q}`, chunk.Err.Error()),
+				})
+				s.hub.Publish(sess.ID, Event{Type: "error", Data: map[string]any{"error": chunk.Err.Error()}})
+				return
+			}
+			if chunk.ReasoningDelta != "" {
+				reasoningBuf.WriteString(chunk.ReasoningDelta)
+				s.hub.Publish(sess.ID, Event{
+					Type: "reasoning_delta",
+					Data: map[string]any{"text": chunk.ReasoningDelta},
+				})
+			}
+			if chunk.ContentDelta != "" {
+				if !answering {
+					answering = true
+					emitAvatar("answering")
+				}
+				contentBuf.WriteString(chunk.ContentDelta)
+				s.hub.Publish(sess.ID, Event{
+					Type: "content_delta",
+					Data: map[string]any{"text": chunk.ContentDelta},
+				})
+			}
+			if len(chunk.ToolCalls) > 0 {
+				toolCalls = append(toolCalls, chunk.ToolCalls...)
+			}
+			if chunk.Usage != nil {
+				usage = chunk.Usage
+			}
+		}
+
+		var tcJSON string
+		if len(toolCalls) > 0 {
+			if b, err := json.Marshal(toolCalls); err == nil {
+				tcJSON = string(b)
+			}
+		}
+
+		saved, err := s.store.AppendMessage(ctx, store.Message{
+			SessionID:     sess.ID,
+			Role:          "assistant",
+			AuthorName:    botID,
+			Content:       contentBuf.String(),
+			Reasoning:     reasoningBuf.String(),
+			ToolCallsJSON: tcJSON,
+		})
+		if err != nil {
+			emitAvatar("error")
+			s.hub.Publish(sess.ID, Event{Type: "error", Data: map[string]any{"error": err.Error()}})
+			return
+		}
+
+		trace := store.Trace{
+			SessionID: sess.ID,
+			Kind:      "llm_call",
+			BotID:     botID,
+			Model:     modelID,
+			LatencyMs: time.Since(start).Milliseconds(),
+			Status:    "ok",
+		}
+		if usage != nil {
+			trace.PromptTokens = usage.PromptTokens
+			trace.CompletionTokens = usage.CompletionTokens
+			trace.CachedTokens = usage.CachedTokens
+			trace.CostUSD = s.providers.EstimateCost(provName, modelID, usage)
+		}
+		_, _ = s.store.InsertTrace(ctx, trace)
+
+		if len(toolCalls) == 0 || s.mcp == nil {
+			emitAvatar("idle")
+			s.hub.Publish(sess.ID, Event{
+				Type: "message_saved",
+				Data: map[string]any{"message": saved},
+			})
+			return
+		}
+
+		// Execute requested tool calls and continue the loop.
+		if s.harness != nil {
+			ctxWindow := 128000
+			if mc, ok := s.cfg.FindModel(provName, modelID); ok && mc.ContextWindow > 0 {
+				ctxWindow = mc.ContextWindow
+			}
+			chatMsgs, _ = s.harness.CompactMessages(chatMsgs, ctxWindow, 8)
+		}
+
+		emitAvatar("thinking")
+		for _, tc := range toolCalls {
+			s.hub.Publish(sess.ID, Event{
+				Type: "tool_start",
+				Data: map[string]any{
+					"call_id": tc.ID,
+					"name":    tc.Name,
+					"args":    tc.Arguments,
+				},
+			})
+
+			tStart := time.Now()
+			result, toolErr := s.mcp.Execute(ctx, botID, sess.ID, tc.Name, json.RawMessage(tc.Arguments))
+			status := "ok"
+			if errors.Is(toolErr, mcp.ErrApprovalDenied) {
+				status = "denied"
+				result = "Tool execution was denied by the user."
+			} else if toolErr != nil {
+				status = "error"
+				result = "Tool execution error: " + toolErr.Error()
+			}
+
+			payloadBytes, _ := json.Marshal(map[string]any{
+				"call_id": tc.ID,
+				"name":    tc.Name,
+				"args":    tc.Arguments,
+				"result":  result,
+			})
+			_, _ = s.store.InsertTrace(ctx, store.Trace{
+				SessionID:   sess.ID,
+				Kind:        "mcp_tool",
+				BotID:       botID,
+				LatencyMs:   time.Since(tStart).Milliseconds(),
+				Status:      status,
+				PayloadJSON: string(payloadBytes),
+			})
+
+			_, _ = s.store.AppendMessage(ctx, store.Message{
+				SessionID:  sess.ID,
+				Role:       "tool",
+				AuthorName: tc.Name,
+				Content:    result,
+				ToolCallID: tc.ID,
+			})
+
+			s.hub.Publish(sess.ID, Event{
+				Type: "tool_end",
+				Data: map[string]any{
+					"call_id": tc.ID,
+					"name":    tc.Name,
+					"args":    tc.Arguments,
+					"result":  result,
+					"status":  status,
+				},
+			})
+		}
+	}
+
+	emitAvatar("idle")
+	s.hub.Publish(sess.ID, Event{
+		Type: "error",
+		Data: map[string]any{"error": "max tool iterations reached"},
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{"error": msg})
+}

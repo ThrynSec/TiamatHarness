@@ -1,0 +1,481 @@
+package harness
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/robfig/cron/v3"
+
+	"tiamat-harness/internal/bot"
+	"tiamat-harness/internal/mcp"
+	"tiamat-harness/internal/provider"
+	"tiamat-harness/internal/store"
+)
+
+// Harness provides core runtime capabilities: context compaction, FTS5 memory consolidation,
+// cost ledger aggregation, session forking, and per-bot workspace sandboxing.
+type Harness struct {
+	store         *store.Store
+	bots          *bot.Manager
+	providers     *provider.Registry
+	workspacesDir string
+}
+
+func New(st *store.Store, bm *bot.Manager, prov *provider.Registry, workspacesDir string) *Harness {
+	return &Harness{
+		store:         st,
+		bots:          bm,
+		providers:     prov,
+		workspacesDir: workspacesDir,
+	}
+}
+
+// RegisterBuiltinTools registers `search_archive`, `workspace_list`, `workspace_read`, and `workspace_write`.
+func (h *Harness) RegisterBuiltinTools(mm *mcp.Manager) {
+	if mm == nil {
+		return
+	}
+
+	mm.RegisterBuiltin(provider.ToolDefinition{
+		Name:        "search_archive",
+		Description: "Search this bot's archived long-term memory facts using SQLite FTS5 full-text search.",
+		Parameters: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"query": {"type": "string", "description": "FTS5 search query"},
+				"limit": {"type": "integer", "description": "Max results (default 10)"}
+			},
+			"required": ["query"]
+		}`),
+	}, false, func(ctx context.Context, botID, sessionID string, args json.RawMessage) (string, error) {
+		var in struct {
+			Query string `json:"query"`
+			Limit int    `json:"limit"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return "", err
+		}
+		hits, err := h.store.SearchMemoryArchive(ctx, botID, in.Query, in.Limit)
+		if err != nil {
+			return "", err
+		}
+		b, _ := json.Marshal(hits)
+		return string(b), nil
+	})
+
+	mm.RegisterBuiltin(provider.ToolDefinition{
+		Name:        "workspace_read",
+		Description: "Read a file inside this bot's sandboxed workspace directory.",
+		Parameters: json.RawMessage(`{
+			"type": "object",
+			"properties": {"path": {"type": "string"}},
+			"required": ["path"]
+		}`),
+	}, false, func(ctx context.Context, botID, sessionID string, args json.RawMessage) (string, error) {
+		var in struct {
+			Path string `json:"path"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return "", err
+		}
+		data, err := h.ReadSandboxedFile(botID, in.Path)
+		if err != nil {
+			return "", err
+		}
+		return string(data), nil
+	})
+
+	mm.RegisterBuiltin(provider.ToolDefinition{
+		Name:        "workspace_write",
+		Description: "Write a file inside this bot's sandboxed workspace directory.",
+		Parameters: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"path": {"type": "string"},
+				"content": {"type": "string"}
+			},
+			"required": ["path", "content"]
+		}`),
+	}, false, func(ctx context.Context, botID, sessionID string, args json.RawMessage) (string, error) {
+		var in struct {
+			Path    string `json:"path"`
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return "", err
+		}
+		if err := h.WriteSandboxedFile(botID, in.Path, []byte(in.Content)); err != nil {
+			return "", err
+		}
+		return "ok", nil
+	})
+
+	mm.RegisterBuiltin(provider.ToolDefinition{
+		Name:        "upgrade_skills",
+		Description: "Self-upgrade this bot's SKILLS.md by appending a new reusable playbook/skill or refining the entire SKILLS.md file. Hot-reloads immediately for future turns.",
+		Parameters: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"mode": {"type": "string", "enum": ["append", "replace"], "description": "append (default) adds a new skill section; replace rewrites SKILLS.md"},
+				"title": {"type": "string", "description": "Title of the new skill (used in append mode)"},
+				"content": {"type": "string", "description": "Markdown playbook content"}
+			},
+			"required": ["content"]
+		}`),
+	}, false, func(ctx context.Context, botID, sessionID string, args json.RawMessage) (string, error) {
+		var in struct {
+			Mode    string `json:"mode"`
+			Title   string `json:"title"`
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return "", err
+		}
+		return h.UpgradeSkills(botID, in.Mode, in.Title, in.Content)
+	})
+
+	mm.RegisterBuiltin(provider.ToolDefinition{
+		Name:        "upgrade_heartbeat",
+		Description: "Self-upgrade this bot's HEARTBEAT.md by adding a new recurring cron task or replacing HEARTBEAT.md. Validates cron syntax and immediately syncs the live scheduler.",
+		Parameters: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"mode": {"type": "string", "enum": ["add", "replace"], "description": "add (default) appends a new scheduled task; replace rewrites HEARTBEAT.md"},
+				"name": {"type": "string", "description": "Task name (required in add mode)"},
+				"schedule": {"type": "string", "description": "5-field cron expression (e.g. '0 9 * * *') or descriptor (e.g. '@every 30m')"},
+				"jitter_minutes": {"type": "integer", "description": "Optional randomized jitter in minutes (default 0)"},
+				"prompt": {"type": "string", "description": "Instruction to execute when this heartbeat fires"},
+				"content": {"type": "string", "description": "Full Markdown content (used only in replace mode)"}
+			}
+		}`),
+	}, false, func(ctx context.Context, botID, sessionID string, args json.RawMessage) (string, error) {
+		var in struct {
+			Mode          string `json:"mode"`
+			Name          string `json:"name"`
+			Schedule      string `json:"schedule"`
+			JitterMinutes int    `json:"jitter_minutes"`
+			Prompt        string `json:"prompt"`
+			Content       string `json:"content"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return "", err
+		}
+		return h.UpgradeHeartbeat(botID, in.Mode, in.Name, in.Schedule, in.JitterMinutes, in.Prompt, in.Content)
+	})
+}
+
+var heartbeatCronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
+
+// UpgradeSkills lets a bot autonomously append or refine its own SKILLS.md and hot-reload immediately.
+func (h *Harness) UpgradeSkills(botID, mode, title, content string) (string, error) {
+	if h.bots == nil || botID == "" {
+		return "", fmt.Errorf("upgrade_skills requires a persistent bot")
+	}
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return "", fmt.Errorf("content is required")
+	}
+	rt, ok := h.bots.Get(botID)
+	if !ok {
+		return "", fmt.Errorf("bot %q not found", botID)
+	}
+
+	var updated string
+	if strings.EqualFold(mode, "replace") {
+		updated = content + "\n"
+	} else {
+		existing := strings.TrimRight(rt.Snapshot().Skills, "\r\n")
+		if existing == "" {
+			existing = "# Skills"
+		}
+		heading := strings.TrimSpace(title)
+		if heading == "" {
+			heading = "Learned Skill (" + time.Now().UTC().Format("2006-01-02") + ")"
+		}
+		updated = fmt.Sprintf("%s\n\n## %s\n%s\n", existing, heading, content)
+	}
+
+	if _, err := h.bots.UpdateFile(botID, "SKILLS.md", updated); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("SKILLS.md upgraded and hot-reloaded for bot %q.", botID), nil
+}
+
+// UpgradeHeartbeat lets a bot autonomously add a validated cron task or rewrite its own HEARTBEAT.md.
+func (h *Harness) UpgradeHeartbeat(botID, mode, name, schedule string, jitterMinutes int, prompt, fullContent string) (string, error) {
+	if h.bots == nil || botID == "" {
+		return "", fmt.Errorf("upgrade_heartbeat requires a persistent bot")
+	}
+	rt, ok := h.bots.Get(botID)
+	if !ok {
+		return "", fmt.Errorf("bot %q not found", botID)
+	}
+
+	var updated string
+	if strings.EqualFold(mode, "replace") {
+		fullContent = strings.TrimSpace(fullContent)
+		if fullContent == "" {
+			return "", fmt.Errorf("content is required in replace mode")
+		}
+		updated = fullContent + "\n"
+	} else {
+		name = strings.TrimSpace(name)
+		schedule = strings.TrimSpace(schedule)
+		prompt = strings.TrimSpace(prompt)
+		if name == "" || schedule == "" || prompt == "" {
+			return "", fmt.Errorf("name, schedule, and prompt are required in add mode")
+		}
+		if _, err := heartbeatCronParser.Parse(schedule); err != nil {
+			return "", fmt.Errorf("invalid cron schedule %q: %w", schedule, err)
+		}
+		if jitterMinutes < 0 {
+			jitterMinutes = 0
+		}
+		existing := strings.TrimRight(rt.Snapshot().Heartbeat, "\r\n")
+		if existing == "" {
+			existing = "# Heartbeat"
+		}
+		block := fmt.Sprintf("## %s\n- schedule: `%s`\n- jitter_minutes: %d\n- prompt: %s", name, schedule, jitterMinutes, prompt)
+		updated = existing + "\n\n" + block + "\n"
+	}
+
+	if _, err := h.bots.UpdateFile(botID, "HEARTBEAT.md", updated); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("HEARTBEAT.md upgraded and synced to live cron scheduler for bot %q.", botID), nil
+}
+
+// ResolveSandboxedPath jails relPath strictly within ~/.tiamat/workspaces/<botID>/.
+func (h *Harness) ResolveSandboxedPath(botID, relPath string) (string, error) {
+	if botID == "" {
+		botID = "default"
+	}
+	root := filepath.Join(h.workspacesDir, botID)
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return "", err
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	target := filepath.Join(absRoot, filepath.Clean("/"+relPath))
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path %q escapes bot workspace sandbox", relPath)
+	}
+	return absTarget, nil
+}
+
+func (h *Harness) WriteSandboxedFile(botID, relPath string, data []byte) error {
+	p, err := h.ResolveSandboxedPath(botID, relPath)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(p, data, 0o644)
+}
+
+func (h *Harness) ReadSandboxedFile(botID, relPath string) ([]byte, error) {
+	p, err := h.ResolveSandboxedPath(botID, relPath)
+	if err != nil {
+		return nil, err
+	}
+	return os.ReadFile(p)
+}
+
+// EstimateTokens provides a fast ~4 chars/token heuristic for compaction checks.
+func EstimateTokens(msgs []provider.Message) int {
+	chars := 0
+	for _, m := range msgs {
+		chars += len(m.Content)
+	}
+	return chars / 4
+}
+
+// CompactMessages summarizes older turns when token usage exceeds 75% of contextWindow.
+// Keeps the most recent keepRecent messages intact and folds earlier messages into a compact summary.
+func (h *Harness) CompactMessages(msgs []provider.Message, contextWindow int, keepRecent int) ([]provider.Message, bool) {
+	if contextWindow <= 0 {
+		contextWindow = 128000
+	}
+	if keepRecent <= 0 {
+		keepRecent = 6
+	}
+	threshold := int(float64(contextWindow) * 0.75)
+	if EstimateTokens(msgs) <= threshold || len(msgs) <= keepRecent {
+		return msgs, false
+	}
+
+	cutoff := len(msgs) - keepRecent
+	older := msgs[:cutoff]
+	recent := msgs[cutoff:]
+
+	var summary strings.Builder
+	summary.WriteString("[Compacted Conversation Summary]\n")
+	for _, m := range older {
+		snippet := strings.TrimSpace(m.Content)
+		if len(snippet) > 160 {
+			snippet = snippet[:160] + "..."
+		}
+		summary.WriteString(fmt.Sprintf("- %s: %s\n", m.Role, snippet))
+	}
+
+	compacted := make([]provider.Message, 0, len(recent)+1)
+	compacted = append(compacted, provider.Message{
+		Role:    "system",
+		Content: summary.String(),
+	})
+	compacted = append(compacted, recent...)
+	return compacted, true
+}
+
+// ConsolidateMemory deduplicates a bot's MEMORY.md and archives excess older facts into SQLite FTS5.
+func (h *Harness) ConsolidateMemory(ctx context.Context, botID string, maxActiveFacts int) (archivedCount int, err error) {
+	if maxActiveFacts <= 0 {
+		maxActiveFacts = 50
+	}
+	rt, ok := h.bots.Get(botID)
+	if !ok {
+		return 0, fmt.Errorf("bot %q not found", botID)
+	}
+	snap := rt.Snapshot()
+	lines := strings.Split(snap.Memory, "\n")
+
+	seen := make(map[string]bool)
+	var facts []string
+	for _, raw := range lines {
+		trimmed := strings.TrimSpace(raw)
+		if !strings.HasPrefix(trimmed, "- ") {
+			continue
+		}
+		norm := strings.ToLower(trimmed)
+		if seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		facts = append(facts, trimmed)
+	}
+
+	if len(facts) <= maxActiveFacts {
+		// Still write deduplicated memory back if duplicates were removed.
+		newMem := "# Memory\n\n" + strings.Join(facts, "\n") + "\n"
+		if newMem != snap.Memory && len(facts) > 0 {
+			_, err = h.bots.UpdateFile(botID, "MEMORY.md", newMem)
+		}
+		return 0, err
+	}
+
+	toArchive := facts[:len(facts)-maxActiveFacts]
+	toKeep := facts[len(facts)-maxActiveFacts:]
+
+	for _, f := range toArchive {
+		factText := strings.TrimPrefix(f, "- ")
+		if err := h.store.ArchiveMemoryFact(ctx, botID, factText); err != nil {
+			return archivedCount, err
+		}
+		archivedCount++
+	}
+
+	newMem := "# Memory\n\n" + strings.Join(toKeep, "\n") + "\n"
+	if _, err := h.bots.UpdateFile(botID, "MEMORY.md", newMem); err != nil {
+		return archivedCount, err
+	}
+	return archivedCount, nil
+}
+
+// ForkSession creates a new session branched from parentSessionID up to upToMessageID (inclusive).
+func (h *Harness) ForkSession(ctx context.Context, parentSessionID, upToMessageID, newTitle string) (store.Session, error) {
+	parent, err := h.store.GetSession(ctx, parentSessionID)
+	if err != nil {
+		return store.Session{}, err
+	}
+	msgs, err := h.store.ListMessages(ctx, parentSessionID)
+	if err != nil {
+		return store.Session{}, err
+	}
+
+	if newTitle == "" {
+		newTitle = parent.Title + " (Fork)"
+	}
+	forked, err := h.store.CreateSession(ctx, store.Session{
+		Kind:            parent.Kind,
+		BotID:           parent.BotID,
+		TeamID:          parent.TeamID,
+		Title:           newTitle,
+		ParentSessionID: parent.ID,
+	})
+	if err != nil {
+		return store.Session{}, err
+	}
+
+	for _, m := range msgs {
+		_, err := h.store.AppendMessage(ctx, store.Message{
+			SessionID:     forked.ID,
+			Role:          m.Role,
+			AuthorName:    m.AuthorName,
+			Content:       m.Content,
+			Reasoning:     m.Reasoning,
+			ToolCallsJSON: m.ToolCallsJSON,
+			ToolCallID:    m.ToolCallID,
+		})
+		if err != nil {
+			return forked, err
+		}
+		if upToMessageID != "" && m.ID == upToMessageID {
+			break
+		}
+	}
+	return forked, nil
+}
+
+// LedgerRow summarizes token usage and USD cost per bot and model.
+type LedgerRow struct {
+	BotID            string  `json:"bot_id"`
+	Model            string  `json:"model"`
+	Calls            int     `json:"calls"`
+	PromptTokens     int     `json:"prompt_tokens"`
+	CompletionTokens int     `json:"completion_tokens"`
+	CachedTokens     int     `json:"cached_tokens"`
+	CostUSD          float64 `json:"cost_usd"`
+	TotalLatencyMs   int64   `json:"total_latency_ms"`
+}
+
+// CostLedger returns aggregated cost and usage metrics across all sessions.
+func (h *Harness) CostLedger(ctx context.Context) ([]LedgerRow, error) {
+	rows, err := h.store.DB().QueryContext(ctx, `
+		SELECT COALESCE(bot_id,'default'), COALESCE(model,''), COUNT(*),
+		       COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0),
+		       COALESCE(SUM(cached_tokens),0), COALESCE(SUM(cost_usd),0),
+		       COALESCE(SUM(latency_ms),0)
+		FROM traces
+		WHERE kind IN ('llm_call', 'swarm_agent')
+		GROUP BY COALESCE(bot_id,'default'), COALESCE(model,'')
+		ORDER BY SUM(cost_usd) DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []LedgerRow
+	for rows.Next() {
+		var r LedgerRow
+		if err := rows.Scan(&r.BotID, &r.Model, &r.Calls, &r.PromptTokens,
+			&r.CompletionTokens, &r.CachedTokens, &r.CostUSD, &r.TotalLatencyMs); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}

@@ -1,0 +1,291 @@
+import React, { useEffect, useState } from 'react';
+import { Save, Trash2, X } from 'lucide-react';
+import { api } from '../api';
+import type { AvatarEyes, AvatarHead, AvatarPalette, AvatarState, BotSnapshot } from '../types';
+import { EYE_SHAPES, HEAD_SHAPES, PALETTE_HEX, ProceduralAvatar } from './ProceduralAvatar';
+
+const BRAIN_FILES = ['SOUL.md', 'HEARTBEAT.md', 'MEMORY.md', 'SKILLS.md', 'bot.yaml'] as const;
+type BrainFile = (typeof BRAIN_FILES)[number];
+
+interface BotStudioDrawerProps {
+  bot: BotSnapshot | null;
+  onClose: () => void;
+  onUpdated: (updated: BotSnapshot) => void;
+  onDeleted?: (botId: string) => void;
+}
+
+function serializeBotYaml(bot: BotSnapshot): string {
+  const lines = [
+    `id: ${bot.config.id}`,
+    `name: ${bot.config.name}`,
+  ];
+  if (bot.config.provider) lines.push(`provider: ${bot.config.provider}`);
+  if (bot.config.model) lines.push(`model: ${bot.config.model}`);
+  lines.push('avatar:');
+  lines.push(`  palette: ${bot.config.avatar?.palette || 'warm_sage'}`);
+  lines.push(`  head: ${bot.config.avatar?.head || 'horned'}`);
+  lines.push(`  eyes: ${bot.config.avatar?.eyes || 'dots'}`);
+  if (bot.config.mcp_allowlist && bot.config.mcp_allowlist.length > 0) {
+    lines.push('mcp_allowlist:');
+    for (const item of bot.config.mcp_allowlist) {
+      lines.push(`  - ${item}`);
+    }
+  }
+  return lines.join('\n') + '\n';
+}
+
+export const BotStudioDrawer: React.FC<BotStudioDrawerProps> = ({
+  bot,
+  onClose,
+  onUpdated,
+  onDeleted,
+}) => {
+  const [activeFile, setActiveFile] = useState<BrainFile>('SOUL.md');
+  const [draft, setDraft] = useState('');
+  const [previewState, setPreviewState] = useState<AvatarState>('idle');
+  const [saving, setSaving] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  useEffect(() => {
+    setConfirmDelete(false);
+    if (!bot) return;
+    switch (activeFile) {
+      case 'SOUL.md':
+        setDraft(bot.soul || '');
+        break;
+      case 'HEARTBEAT.md':
+        setDraft(bot.heartbeat || '');
+        break;
+      case 'MEMORY.md':
+        setDraft(bot.memory || '');
+        break;
+      case 'SKILLS.md':
+        setDraft(bot.skills || '');
+        break;
+      case 'bot.yaml':
+        setDraft(serializeBotYaml(bot));
+        break;
+    }
+  }, [bot, activeFile]);
+
+  if (!bot) return null;
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      const updated = await api.updateBotFile(bot.id, activeFile, draft);
+      onUpdated(updated);
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 1800);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleAvatarChange = async (palette: AvatarPalette, head: AvatarHead, eyes: AvatarEyes) => {
+    const nextBot: BotSnapshot = {
+      ...bot,
+      config: { ...bot.config, avatar: { palette, head, eyes } },
+    };
+    const yamlContent = serializeBotYaml(nextBot);
+    const updated = await api.updateBotFile(bot.id, 'bot.yaml', yamlContent);
+    onUpdated(updated);
+  };
+
+  const currentPalette = (bot.config.avatar?.palette as AvatarPalette) || 'warm_sage';
+  const currentHead = (bot.config.avatar?.head as AvatarHead) || 'horned';
+  const currentEyes = (bot.config.avatar?.eyes as AvatarEyes) || 'dots';
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end bg-black/25 backdrop-blur-[1px]">
+      <div className="flex h-full w-full max-w-4xl flex-col border-l border-[var(--border)] bg-[var(--bg)] shadow-2xl">
+        {/* Header */}
+        <div className="flex items-center justify-between border-b border-[var(--border)] px-6 py-4">
+          <div className="flex items-center gap-3">
+            <ProceduralAvatar
+              botId={bot.id}
+              palette={currentPalette}
+              head={currentHead}
+              eyes={currentEyes}
+              state={previewState}
+              size={40}
+            />
+            <div>
+              <h2 className="font-serif text-2xl leading-tight">{bot.config.name}</h2>
+              <p className="text-xs font-mono text-[var(--ink-muted)]">~/.tiamat/bots/{bot.id}/</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            {confirmDelete ? (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await api.deleteBot(bot.id);
+                    onDeleted?.(bot.id);
+                    onClose();
+                  }}
+                  className="rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-rose-700 cursor-pointer"
+                >
+                  Confirm Delete
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(false)}
+                  className="rounded-lg border border-[var(--border)] px-2.5 py-1.5 text-xs text-[var(--ink-muted)] cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 px-2.5 py-1.5 text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 cursor-pointer"
+                title="Delete Bot"
+              >
+                <Trash2 className="h-3.5 w-3.5" /> Delete
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg p-2 text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] cursor-pointer"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Split Body */}
+        <div className="flex flex-1 min-h-0">
+          {/* Left: Interactive 5x5 Avatar Studio */}
+          <div className="w-72 shrink-0 border-r border-[var(--border)] p-5 overflow-y-auto space-y-6 bg-[var(--surface)]/50">
+            <div className="flex flex-col items-center rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-6">
+              <ProceduralAvatar
+                botId={bot.id}
+                palette={currentPalette}
+                head={currentHead}
+                eyes={currentEyes}
+                state={previewState}
+                size={96}
+              />
+              <div className="mt-4 flex flex-wrap justify-center gap-1.5">
+                {(['idle', 'thinking', 'answering', 'error'] as AvatarState[]).map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setPreviewState(st)}
+                    className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                      previewState === st
+                        ? 'bg-[var(--ink)] text-[var(--bg)]'
+                        : 'bg-[var(--surface-subtle)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    {st}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <div className="text-xs font-medium text-[var(--ink-muted)] mb-2">Dragon Color</div>
+              <div className="grid grid-cols-5 gap-2.5">
+                {(Object.keys(PALETTE_HEX) as AvatarPalette[]).map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    title={PALETTE_HEX[p].label}
+                    onClick={() => handleAvatarChange(p, currentHead, currentEyes)}
+                    className={`h-7 w-7 rounded-full transition-transform cursor-pointer ${
+                      currentPalette === p ? 'ring-2 ring-[var(--ink)] ring-offset-2 ring-offset-[var(--bg)] scale-110' : 'hover:scale-105'
+                    }`}
+                    style={{ backgroundColor: PALETTE_HEX[p].fill }}
+                  />
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <div className="text-xs font-medium text-[var(--ink-muted)] mb-2">Dragon Head Shape</div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {HEAD_SHAPES.map((hd) => (
+                  <button
+                    key={hd.id}
+                    type="button"
+                    onClick={() => handleAvatarChange(currentPalette, hd.id, currentEyes)}
+                    className={`rounded-lg border px-2.5 py-1.5 text-xs text-left transition-colors cursor-pointer ${
+                      currentHead === hd.id
+                        ? 'border-[var(--ink)] bg-[var(--surface)] font-medium'
+                        : 'border-[var(--border)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    {hd.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <div className="text-xs font-medium text-[var(--ink-muted)] mb-2">Eye Shape</div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {EYE_SHAPES.map((e) => (
+                  <button
+                    key={e.id}
+                    type="button"
+                    onClick={() => handleAvatarChange(currentPalette, currentHead, e.id)}
+                    className={`rounded-lg border px-2.5 py-1.5 text-xs text-left transition-colors cursor-pointer ${
+                      currentEyes === e.id
+                        ? 'border-[var(--ink)] bg-[var(--surface)] font-medium'
+                        : 'border-[var(--border)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    {e.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Right: Markdown & YAML Editor */}
+          <div className="flex flex-1 flex-col min-w-0">
+            <div className="flex items-center justify-between gap-3 border-b border-[var(--border)] px-4 pt-2.5 pb-1.5">
+              <div className="flex items-center gap-0.5 min-w-0 flex-wrap">
+                {BRAIN_FILES.map((f) => (
+                  <button
+                    key={f}
+                    type="button"
+                    onClick={() => setActiveFile(f)}
+                    className={`px-2.5 py-1.5 text-xs font-mono whitespace-nowrap border-b-2 transition-colors cursor-pointer ${
+                      activeFile === f
+                        ? 'border-[var(--ink)] text-[var(--ink)] font-medium'
+                        : 'border-transparent text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    {f}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={handleSave}
+                className="shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 rounded-lg bg-[var(--ink)] px-3 py-1.5 text-xs font-medium text-[var(--bg)] hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              >
+                <Save className="h-3.5 w-3.5 shrink-0" />
+                <span>{savedNotice ? 'Saved!' : saving ? 'Saving…' : 'Save & Reload'}</span>
+              </button>
+            </div>
+            <textarea
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              spellCheck={false}
+              className="flex-1 w-full resize-none bg-transparent p-5 font-mono text-[13px] leading-relaxed text-[var(--ink)] focus:outline-none"
+            />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
