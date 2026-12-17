@@ -56,7 +56,7 @@ export interface BotSnapshot {
 
 export interface Session {
   id: string;
-  kind: 'bot_chat' | 'heartbeat' | 'discord' | 'team';
+  kind: 'bot_chat' | 'heartbeat' | 'discord' | 'team' | 'meta_bot' | 'meta_team';
   bot_id?: string;
   team_id?: string;
   external_id?: string;

@@ -62,6 +62,10 @@ export const api = {
     }),
   deleteBot: (botId: string) =>
     req<void>(`/api/bots/${encodeURIComponent(botId)}`, { method: 'DELETE' }),
+  openBotMetaSession: (botId: string) =>
+    req<Session>(`/api/bots/${encodeURIComponent(botId)}/meta-session`, { method: 'POST' }),
+  openTeamMetaSession: (teamId: string) =>
+    req<Session>(`/api/teams/${encodeURIComponent(teamId)}/meta-session`, { method: 'POST' }),
   getBotDiscord: (botId: string) =>
     req<BotDiscordStatus>(`/api/bots/${encodeURIComponent(botId)}/discord`),
   updateBotDiscord: (

@@ -19,6 +19,7 @@ import {
   Plus,
   Settings,
   SlidersHorizontal,
+  Sparkles,
   Square,
   Sun,
   Trash2,
@@ -443,6 +444,19 @@ export default function App() {
     await qc.invalidateQueries({ queryKey: ['sessions'] });
   };
 
+  const handleOpenBotMeta = async (botId: string) => {
+    setSelectedBotId(botId);
+    const metaSess = await api.openBotMetaSession(botId);
+    setActiveSessionId(metaSess.id);
+    await qc.invalidateQueries({ queryKey: ['sessions'] });
+  };
+
+  const handleOpenTeamMeta = async (teamId: string) => {
+    const metaSess = await api.openTeamMetaSession(teamId);
+    setActiveSessionId(metaSess.id);
+    await qc.invalidateQueries({ queryKey: ['sessions'] });
+  };
+
   const activeWorkspaceDir = activeSessionId
     ? activeSessionQuery.data?.session.workspace_dir || ''
     : pendingWorkspaceDir;
@@ -760,7 +774,8 @@ export default function App() {
                     return (
                       <div
                         key={b.id}
-                        onClick={() => setSelectedBotId(b.id)}
+                        onClick={() => handleOpenBotMeta(b.id)}
+                        title={`Open Meta Session with ${b.config.name} (knows all your sessions)`}
                         className={`group flex items-center gap-2.5 rounded-xl px-2.5 py-2 cursor-pointer transition-colors ${
                           selected ? 'bg-[var(--surface-subtle)]' : 'hover:bg-[var(--surface-subtle)]/60'
                         }`}
@@ -846,22 +861,32 @@ export default function App() {
                   {teams.map((t) => (
                     <div
                       key={t.id}
-                      onClick={async () => {
-                        const sess = await api.createSession({
-                          kind: 'team',
-                          team_id: t.id,
-                          title: t.name,
-                          workspace_dir: pendingWorkspaceDir || undefined,
-                        });
-                        setActiveSessionId(sess.id);
-                        qc.invalidateQueries({ queryKey: ['sessions'] });
-                      }}
+                      onClick={() => handleOpenTeamMeta(t.id)}
+                      title={`Open Meta Session with ${t.name} (knows all your team sessions)`}
                       className="group flex items-center gap-2.5 rounded-xl px-2.5 py-2 cursor-pointer hover:bg-[var(--surface-subtle)]/70 transition-colors"
                     >
                       <div className="min-w-0 flex-1 space-y-1.5">
                         <div className="flex items-center justify-between gap-1">
                           <span className="truncate text-sm font-medium">{t.name}</span>
                           <div className="flex items-center gap-0.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={async (ev) => {
+                                ev.stopPropagation();
+                                const sess = await api.createSession({
+                                  kind: 'team',
+                                  team_id: t.id,
+                                  title: t.name,
+                                  workspace_dir: pendingWorkspaceDir || undefined,
+                                });
+                                setActiveSessionId(sess.id);
+                                qc.invalidateQueries({ queryKey: ['sessions'] });
+                              }}
+                              title="New regular team chat"
+                              className="opacity-0 group-hover:opacity-100 rounded-lg p-1 text-[var(--ink-muted)] hover:bg-[var(--surface)] hover:text-[var(--ink)] transition-opacity cursor-pointer"
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                            </button>
                             <button
                               type="button"
                               onClick={(ev) => {
@@ -947,6 +972,11 @@ export default function App() {
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
                           <span className="truncate text-xs font-medium">{s.title || 'Untitled'}</span>
+                          {(s.kind === 'meta_bot' || s.kind === 'meta_team') && (
+                            <span className="rounded bg-purple-500/15 px-1 py-0.5 text-[9px] font-medium text-purple-600 dark:text-purple-300">
+                              Meta
+                            </span>
+                          )}
                           {s.kind === 'discord' && (
                             <span className="rounded bg-indigo-500/15 px-1 py-0.5 text-[9px] font-medium text-indigo-600 dark:text-indigo-300">
                               Discord
@@ -1045,23 +1075,41 @@ export default function App() {
                   })}
                 </div>
               ) : activeBot ? (
-                <ProceduralAvatar
-                  botId={activeBot.id}
-                  palette={activeBot.config.avatar?.palette}
-                  head={activeBot.config.avatar?.head}
-                  eyes={activeBot.config.avatar?.eyes}
-                  state={activeAvatarState}
-                  size={34}
-                />
+                <button
+                  type="button"
+                  onClick={() => handleOpenBotMeta(activeBot.id)}
+                  title={`Open Meta Session with ${activeBot.config.name}`}
+                  className="rounded-full transition-transform hover:scale-105 cursor-pointer"
+                >
+                  <ProceduralAvatar
+                    botId={activeBot.id}
+                    palette={activeBot.config.avatar?.palette}
+                    head={activeBot.config.avatar?.head}
+                    eyes={activeBot.config.avatar?.eyes}
+                    state={activeAvatarState}
+                    size={34}
+                  />
+                </button>
               ) : (
                 <img src="/logo.png" alt="Tiamat Harness" className="h-8 w-8 object-contain" />
               )}
               <div>
-                <h1 className="font-serif text-xl leading-tight">
-                  {activeTeam ? activeTeam.name : activeBot ? activeBot.config.name : 'Tiamat Harness'}
-                </h1>
+                <div className="flex items-center gap-2">
+                  <h1 className="font-serif text-xl leading-tight">
+                    {activeTeam ? activeTeam.name : activeBot ? activeBot.config.name : 'Tiamat Harness'}
+                  </h1>
+                  {(activeSessionQuery.data?.session.kind === 'meta_bot' ||
+                    activeSessionQuery.data?.session.kind === 'meta_team') && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-purple-500/15 px-2 py-0.5 text-[10px] font-medium text-purple-600 dark:text-purple-300">
+                      <Sparkles className="h-2.5 w-2.5" /> Meta Session
+                    </span>
+                  )}
+                </div>
                 <p className="text-[11px] text-[var(--ink-muted)]">
-                  {activeTeam
+                  {activeSessionQuery.data?.session.kind === 'meta_bot' ||
+                  activeSessionQuery.data?.session.kind === 'meta_team'
+                    ? 'Knows all your other sessions here'
+                    : activeTeam
                     ? `${activeTeam.mode} team · ${activeTeam.member_bot_ids.length} members`
                     : activeAvatarState === 'idle'
                     ? 'Ready'

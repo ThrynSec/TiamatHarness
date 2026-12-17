@@ -257,6 +257,21 @@ func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
 	return sess, nil
 }
 
+func (s *Store) GetSessionByExternalID(ctx context.Context, externalID string) (Session, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, kind, COALESCE(bot_id,''), COALESCE(team_id,''), COALESCE(user_id,''), COALESCE(external_id,''),
+		       COALESCE(title,''), COALESCE(workspace_dir,''), COALESCE(parent_session_id,''), created_at, updated_at
+		FROM sessions WHERE external_id = ?
+		LIMIT 1
+	`, externalID)
+	var sess Session
+	if err := row.Scan(&sess.ID, &sess.Kind, &sess.BotID, &sess.TeamID, &sess.UserID, &sess.ExternalID,
+		&sess.Title, &sess.WorkspaceDir, &sess.ParentSessionID, &sess.CreatedAt, &sess.UpdatedAt); err != nil {
+		return Session{}, err
+	}
+	return sess, nil
+}
+
 func (s *Store) ListSessions(ctx context.Context, botID, kind string) ([]Session, error) {
 	query := `
 		SELECT id, kind, COALESCE(bot_id,''), COALESCE(team_id,''), COALESCE(user_id,''), COALESCE(external_id,''),

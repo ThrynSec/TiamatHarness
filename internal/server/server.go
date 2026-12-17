@@ -209,6 +209,7 @@ func (s *Server) buildRouter() chi.Router {
 			r.Get("/bots", s.handleListBots)
 			r.Post("/bots", s.handleCreateBot)
 			r.Get("/bots/{id}", s.handleGetBot)
+			r.Post("/bots/{id}/meta-session", s.handleOpenBotMetaSession)
 			r.Put("/bots/{id}/files/{filename}", s.handleUpdateBotFile)
 			r.Delete("/bots/{id}", s.handleDeleteBot)
 			r.Get("/bots/{id}/discord", s.handleGetBotDiscord)
@@ -222,6 +223,7 @@ func (s *Server) buildRouter() chi.Router {
 			// Teams
 			r.Get("/teams", s.handleListTeams)
 			r.Post("/teams", s.handleUpsertTeam)
+			r.Post("/teams/{id}/meta-session", s.handleOpenTeamMetaSession)
 			r.Delete("/teams/{id}", s.handleDeleteTeam)
 			r.Get("/sessions/{id}/scratchpad", s.handleListScratchpad)
 
@@ -634,6 +636,87 @@ func (s *Server) handleGetBot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleOpenBotMetaSession(w http.ResponseWriter, r *http.Request) {
+	if s.bots == nil {
+		writeError(w, http.StatusServiceUnavailable, "bot manager not initialized")
+		return
+	}
+	u, ok := currentUser(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	botID := chi.URLParam(r, "id")
+	rt, exists := s.bots.Get(botID)
+	if !exists {
+		writeError(w, http.StatusNotFound, "bot not found")
+		return
+	}
+	snap := rt.Snapshot()
+	if !s.canAccessBot(u, snap) {
+		writeError(w, http.StatusForbidden, "access denied to private bot")
+		return
+	}
+
+	extID := fmt.Sprintf("meta:bot:%s:%s", u.ID, botID)
+	if existing, err := s.store.GetSessionByExternalID(r.Context(), extID); err == nil {
+		writeJSON(w, http.StatusOK, existing)
+		return
+	}
+	created, err := s.store.CreateSession(r.Context(), store.Session{
+		Kind:       "meta_bot",
+		BotID:      botID,
+		UserID:     u.ID,
+		ExternalID: extID,
+		Title:      snap.Config.Name + " — Meta Session",
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+func (s *Server) handleOpenTeamMetaSession(w http.ResponseWriter, r *http.Request) {
+	if s.teams == nil {
+		writeError(w, http.StatusServiceUnavailable, "team engine not initialized")
+		return
+	}
+	u, ok := currentUser(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	teamID := chi.URLParam(r, "id")
+	tcfg, exists := s.teams.Get(teamID)
+	if !exists {
+		writeError(w, http.StatusNotFound, "team not found")
+		return
+	}
+	if !s.canAccessTeam(u, tcfg) {
+		writeError(w, http.StatusForbidden, "access denied to private team")
+		return
+	}
+
+	extID := fmt.Sprintf("meta:team:%s:%s", u.ID, teamID)
+	if existing, err := s.store.GetSessionByExternalID(r.Context(), extID); err == nil {
+		writeJSON(w, http.StatusOK, existing)
+		return
+	}
+	created, err := s.store.CreateSession(r.Context(), store.Session{
+		Kind:       "meta_team",
+		TeamID:     teamID,
+		UserID:     u.ID,
+		ExternalID: extID,
+		Title:      tcfg.Name + " — Meta Session",
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
 }
 
 func (s *Server) handleUpdateBotFile(w http.ResponseWriter, r *http.Request) {
@@ -1347,7 +1430,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if sess.Title == "" || sess.Title == "New Session" {
+	if (sess.Title == "" || sess.Title == "New Session") && sess.Kind != "meta_bot" && sess.Kind != "meta_team" {
 		title := strings.TrimSpace(req.Content)
 		if title == "" && len(req.Attachments) > 0 {
 			title = req.Attachments[0].Name
@@ -1461,8 +1544,14 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 	if req.ExecutionMode != "" {
 		ctx = mcp.WithExecutionMode(ctx, req.ExecutionMode)
 	}
-	if sess.Kind == "team" && sess.TeamID != "" && s.teams != nil {
-		if _, err := s.teams.RunTurn(ctx, sess, req.Content); err != nil {
+	if (sess.Kind == "team" || sess.Kind == "meta_team") && sess.TeamID != "" && s.teams != nil {
+		prompt := req.Content
+		if sess.Kind == "meta_team" && s.harness != nil {
+			if digest := s.harness.BuildCrossSessionDigest(ctx, sess); digest != "" {
+				prompt = prompt + "\n\n" + digest
+			}
+		}
+		if _, err := s.teams.RunTurn(ctx, sess, prompt); err != nil {
 			s.hub.Publish(sess.ID, Event{Type: "error", Data: map[string]any{"error": err.Error()}})
 		}
 		return
@@ -1554,15 +1643,21 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 			chatMsgs, _ = s.harness.CompactMessages(chatMsgs, ctxWindow, 8)
 		}
 
-		// 3. Cache-aligned dynamic context: attach volatile timestamp, active workspace & live MEMORY.md to the latest user turn.
+		// 3. Cache-aligned dynamic context: attach volatile timestamp, active workspace, Meta Session digest & live MEMORY.md to the latest user turn.
+		var dynParts []string
 		if activeBotRT != nil {
-			dynCtx := activeBotRT.CompileDynamicContext(bot.PromptOptions{Channel: sess.Kind})
-			if sess.WorkspaceDir != "" {
-				dynCtx += "\nActive Session Workspace: " + sess.WorkspaceDir
+			dynParts = append(dynParts, activeBotRT.CompileDynamicContext(bot.PromptOptions{Channel: sess.Kind}))
+		}
+		if sess.WorkspaceDir != "" {
+			dynParts = append(dynParts, "Active Session Workspace: "+sess.WorkspaceDir)
+		}
+		if sess.Kind == "meta_bot" && s.harness != nil {
+			if digest := s.harness.BuildCrossSessionDigest(ctx, sess); digest != "" {
+				dynParts = append(dynParts, digest)
 			}
-			chatMsgs = harness.AttachDynamicContext(chatMsgs, dynCtx)
-		} else if sess.WorkspaceDir != "" {
-			chatMsgs = harness.AttachDynamicContext(chatMsgs, "<runtime_context>\nActive Session Workspace: "+sess.WorkspaceDir+"\n</runtime_context>")
+		}
+		if len(dynParts) > 0 {
+			chatMsgs = harness.AttachDynamicContext(chatMsgs, strings.Join(dynParts, "\n\n"))
 		}
 
 		emitAvatar("thinking")
@@ -1684,29 +1779,6 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 		}
 
 		// Execute requested tool calls and continue the loop.
-		if s.harness != nil {
-			// 1. Batched rolling tool-output pruning (keeps last 2 tool outputs intact, prunes in batches of 6).
-			chatMsgs, _ = s.harness.PruneToolOutputs(chatMsgs, 2, 6)
-
-			// 2. Context compaction when usage exceeds 75% of model context window.
-			ctxWindow := 128000
-			if mc, ok := s.cfg.FindModel(provName, modelID); ok && mc.ContextWindow > 0 {
-				ctxWindow = mc.ContextWindow
-			}
-			chatMsgs, _ = s.harness.CompactMessages(chatMsgs, ctxWindow, 8)
-		}
-
-		// 3. Cache-aligned dynamic context: attach volatile timestamp, active workspace & live MEMORY.md to the latest user turn.
-		if activeBotRT != nil {
-			dynCtx := activeBotRT.CompileDynamicContext(bot.PromptOptions{Channel: sess.Kind})
-			if sess.WorkspaceDir != "" {
-				dynCtx += "\nActive Session Workspace: " + sess.WorkspaceDir
-			}
-			chatMsgs = harness.AttachDynamicContext(chatMsgs, dynCtx)
-		} else if sess.WorkspaceDir != "" {
-			chatMsgs = harness.AttachDynamicContext(chatMsgs, "<runtime_context>\nActive Session Workspace: "+sess.WorkspaceDir+"\n</runtime_context>")
-		}
-
 		emitAvatar("thinking")
 		for _, tc := range toolCalls {
 			s.hub.Publish(sess.ID, Event{

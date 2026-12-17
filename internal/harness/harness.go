@@ -188,6 +188,173 @@ func (h *Harness) RegisterBuiltinTools(mm *mcp.Manager) {
 		}
 		return h.RunPython(ctx, botID, sessionID, in.Code)
 	})
+
+	mm.RegisterBuiltin(provider.ToolDefinition{
+		Name:        "read_session_history",
+		Description: "Read the full transcript of another past session belonging to this bot/team and user (especially useful in Meta Sessions to inspect details from earlier sessions).",
+		Parameters: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"session_id": {"type": "string", "description": "The ID of the past session to inspect"},
+				"max_messages": {"type": "integer", "description": "Maximum number of recent messages to return (default 40)"}
+			},
+			"required": ["session_id"]
+		}`),
+	}, false, func(ctx context.Context, botID, sessionID string, args json.RawMessage) (string, error) {
+		var in struct {
+			SessionID   string `json:"session_id"`
+			MaxMessages int    `json:"max_messages"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return "", err
+		}
+		return h.ReadPeerSessionHistory(ctx, sessionID, in.SessionID, in.MaxMessages)
+	})
+}
+
+// ReadPeerSessionHistory returns the transcript of targetSessionID if it belongs to the same user
+// and bot/team as currentSessionID.
+func (h *Harness) ReadPeerSessionHistory(ctx context.Context, currentSessionID, targetSessionID string, maxMessages int) (string, error) {
+	if h.store == nil || targetSessionID == "" {
+		return "", fmt.Errorf("session_id is required")
+	}
+	cur, err := h.store.GetSession(ctx, currentSessionID)
+	if err != nil {
+		return "", fmt.Errorf("current session not found")
+	}
+	target, err := h.store.GetSession(ctx, targetSessionID)
+	if err != nil {
+		return "", fmt.Errorf("target session %q not found", targetSessionID)
+	}
+	// Enforce same-user & same-bot/team isolation.
+	curOwner := cur.UserID
+	if curOwner == "" {
+		curOwner = "superadmin"
+	}
+	targetOwner := target.UserID
+	if targetOwner == "" {
+		targetOwner = "superadmin"
+	}
+	if curOwner != targetOwner {
+		return "", fmt.Errorf("access denied to session %q", targetSessionID)
+	}
+	if cur.BotID != "" && target.BotID != cur.BotID {
+		return "", fmt.Errorf("session %q belongs to a different bot", targetSessionID)
+	}
+	if cur.TeamID != "" && target.TeamID != cur.TeamID {
+		return "", fmt.Errorf("session %q belongs to a different team", targetSessionID)
+	}
+
+	msgs, err := h.store.ListMessages(ctx, targetSessionID)
+	if err != nil {
+		return "", err
+	}
+	if maxMessages <= 0 {
+		maxMessages = 40
+	}
+	if len(msgs) > maxMessages {
+		msgs = msgs[len(msgs)-maxMessages:]
+	}
+
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("# Session %q (id=%s, kind=%s, updated=%s)\n\n",
+		target.Title, target.ID, target.Kind, target.UpdatedAt.Format(time.RFC3339)))
+	for _, m := range msgs {
+		if m.Role == "tool" {
+			continue
+		}
+		speaker := m.Role
+		if m.AuthorName != "" {
+			speaker = m.AuthorName
+		}
+		sb.WriteString(fmt.Sprintf("**%s:** %s\n\n", speaker, m.Content))
+	}
+	return sb.String(), nil
+}
+
+// BuildCrossSessionDigest compiles a concise, cache-aligned overview of all other sessions
+// the user has had with the same bot or team, for injection into Meta Sessions.
+func (h *Harness) BuildCrossSessionDigest(ctx context.Context, metaSess store.Session) string {
+	if h.store == nil {
+		return ""
+	}
+	allSessions, err := h.store.ListSessions(ctx, metaSess.BotID, "")
+	if err != nil {
+		return ""
+	}
+
+	metaOwner := metaSess.UserID
+	if metaOwner == "" {
+		metaOwner = "superadmin"
+	}
+
+	var peers []store.Session
+	for _, s := range allSessions {
+		if s.ID == metaSess.ID {
+			continue
+		}
+		sOwner := s.UserID
+		if sOwner == "" {
+			sOwner = "superadmin"
+		}
+		if sOwner != metaOwner {
+			continue
+		}
+		if metaSess.TeamID != "" && s.TeamID != metaSess.TeamID {
+			continue
+		}
+		peers = append(peers, s)
+		if len(peers) >= 20 {
+			break
+		}
+	}
+
+	if len(peers) == 0 {
+		return "<meta_session_context>\nYou are in the Meta Session. There are no other past sessions with this user yet.\n</meta_session_context>"
+	}
+
+	const maxDigestBytes = 12000
+	var sb strings.Builder
+	sb.WriteString("<meta_session_context>\n")
+	sb.WriteString("You are in the Meta Session, which has awareness of ALL other sessions this user has had with you.\n")
+	sb.WriteString("Use `read_session_history(session_id)` if you need the full verbatim transcript of any session below.\n\n")
+
+	for _, p := range peers {
+		if sb.Len() >= maxDigestBytes {
+			sb.WriteString("... (older sessions omitted; call read_session_history for details)\n")
+			break
+		}
+		sb.WriteString(fmt.Sprintf("## Session %q (id: %s | kind: %s | updated: %s)\n",
+			p.Title, p.ID, p.Kind, p.UpdatedAt.Format("2006-01-02 15:04 UTC")))
+		msgs, err := h.store.ListMessages(ctx, p.ID)
+		if err != nil || len(msgs) == 0 {
+			sb.WriteString("  (empty session)\n")
+			continue
+		}
+		// Include up to the last 6 non-tool messages per peer session as a digest.
+		var filtered []store.Message
+		for _, m := range msgs {
+			if m.Role == "user" || m.Role == "assistant" {
+				filtered = append(filtered, m)
+			}
+		}
+		if len(filtered) > 6 {
+			filtered = filtered[len(filtered)-6:]
+		}
+		for _, m := range filtered {
+			snippet := strings.TrimSpace(m.Content)
+			if len(snippet) > 220 {
+				snippet = snippet[:220] + "..."
+			}
+			speaker := m.Role
+			if m.AuthorName != "" {
+				speaker = m.AuthorName
+			}
+			sb.WriteString(fmt.Sprintf("  - %s: %s\n", speaker, snippet))
+		}
+	}
+	sb.WriteString("</meta_session_context>")
+	return sb.String()
 }
 
 // RunPython executes a Python script in isolated mode (-I) with scrubbed environment variables

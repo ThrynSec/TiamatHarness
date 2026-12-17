@@ -149,4 +149,22 @@ func TestHarnessCompactionConsolidationForkLedgerAndSandbox(t *testing.T) {
 	if strings.Contains(withDyn[0].Content, "runtime_context") || !strings.Contains(withDyn[2].Content, "runtime_context") {
 		t.Fatalf("expected dynamic context attached only to latest user turn, got: %+v", withDyn)
 	}
+
+	// 8. Meta Session Cross-Session Digest & Peer History Tool
+	peerSess, _ := st.CreateSession(ctx, store.Session{Kind: "bot_chat", BotID: "bot-1", UserID: "user-1", Title: "Architecture Talk"})
+	_, _ = st.AppendMessage(ctx, store.Message{SessionID: peerSess.ID, Role: "user", Content: "We chose SQLite WAL mode."})
+	otherUserSess, _ := st.CreateSession(ctx, store.Session{Kind: "bot_chat", BotID: "bot-1", UserID: "user-2", Title: "Secret Talk"})
+	_, _ = st.AppendMessage(ctx, store.Message{SessionID: otherUserSess.ID, Role: "user", Content: "TOP SECRET"})
+
+	metaSess, _ := st.CreateSession(ctx, store.Session{Kind: "meta_bot", BotID: "bot-1", UserID: "user-1", ExternalID: "meta:bot:user-1:bot-1", Title: "Bot One — Meta Session"})
+	digest := h.BuildCrossSessionDigest(ctx, metaSess)
+	if !strings.Contains(digest, "Architecture Talk") || !strings.Contains(digest, "SQLite WAL mode") {
+		t.Fatalf("expected peer session in meta digest, got: %s", digest)
+	}
+	if strings.Contains(digest, "TOP SECRET") {
+		t.Fatalf("meta digest leaked another user's session: %s", digest)
+	}
+	if _, err := h.ReadPeerSessionHistory(ctx, metaSess.ID, otherUserSess.ID, 10); err == nil {
+		t.Fatal("expected ReadPeerSessionHistory to block cross-user access")
+	}
 }
