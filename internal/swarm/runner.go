@@ -143,13 +143,23 @@ func (r *Runner) Spawn(ctx context.Context, parentBotID, sessionID, parentTraceI
 		return SpawnResult{}, fmt.Errorf("role and instructions are required")
 	}
 
+	const (
+		maxSwarmTimeout = 300 * time.Second
+		maxSwarmBudget  = 1.00
+	)
 	timeout := time.Duration(req.TimeoutSec) * time.Second
 	if timeout <= 0 {
 		timeout = 60 * time.Second
 	}
+	if timeout > maxSwarmTimeout {
+		timeout = maxSwarmTimeout
+	}
 	budget := req.BudgetUSD
 	if budget <= 0 {
 		budget = 0.25
+	}
+	if budget > maxSwarmBudget {
+		budget = maxSwarmBudget
 	}
 
 	wctx, cancel := context.WithTimeout(WithDepth(ctx, depth+1), timeout)
@@ -166,9 +176,9 @@ func (r *Runner) Spawn(ctx context.Context, parentBotID, sessionID, parentTraceI
 	}
 
 	// Filter tools to allowed_tools and never allow recursive spawn_swarm_agent.
+	allowed := make(map[string]bool, len(req.AllowedTools))
 	var workerTools []provider.ToolDefinition
 	if r.mcp != nil && len(req.AllowedTools) > 0 {
-		allowed := make(map[string]bool, len(req.AllowedTools))
 		for _, t := range req.AllowedTools {
 			if t != "spawn_swarm_agent" {
 				allowed[t] = true
@@ -236,6 +246,15 @@ func (r *Runner) Spawn(ctx context.Context, parentBotID, sessionID, parentTraceI
 		}
 
 		for _, tc := range toolCalls {
+			if !allowed[tc.Name] || tc.Name == "spawn_swarm_agent" {
+				msgs = append(msgs, provider.Message{
+					Role:       "tool",
+					Name:       tc.Name,
+					ToolCallID: tc.ID,
+					Content:    fmt.Sprintf("Error: tool %q is not permitted for this swarm worker", tc.Name),
+				})
+				continue
+			}
 			out, tErr := r.mcp.Execute(wctx, parentBotID, sessionID, tc.Name, json.RawMessage(tc.Arguments))
 			if tErr != nil {
 				out = "Error: " + tErr.Error()

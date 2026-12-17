@@ -71,6 +71,11 @@ func (r *Runner) SyncBot(rt *bot.BotRuntime) int {
 	}
 	delete(r.entries, snap.ID)
 
+	const maxTasksPerBot = 10
+	if len(tasks) > maxTasksPerBot {
+		tasks = tasks[:maxTasksPerBot]
+	}
+
 	var added []cron.EntryID
 	for _, task := range tasks {
 		t := task

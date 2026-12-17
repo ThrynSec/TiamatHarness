@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"tiamat-harness/internal/bot"
 	"tiamat-harness/internal/config"
@@ -210,11 +212,12 @@ func TestAuthDesktopSuperadminWebLoginAndBotVisibility(t *testing.T) {
 	}
 	unauthBots.Body.Close()
 
-	// 2. Desktop superadmin creates user 'alice' and 3 bots (private, public, shared)
+	// 2. Desktop superadmin session (issued via DB session token, matching single-use handshake)
+	_ = st.CreateAuthSession(context.Background(), "desktop-session-tok", superadminUser.ID, time.Hour)
 	doAsDesktop := func(method, path, body string) *http.Response {
 		req, _ := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer desktop-secret-token")
+		req.Header.Set("Authorization", "Bearer desktop-session-tok")
 		r, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatalf("desktop req %s %s: %v", method, path, err)
@@ -222,7 +225,7 @@ func TestAuthDesktopSuperadminWebLoginAndBotVisibility(t *testing.T) {
 		return r
 	}
 
-	uResp := doAsDesktop(http.MethodPost, "/api/users", `{"username":"alice","password":"secret123","role":"user"}`)
+	uResp := doAsDesktop(http.MethodPost, "/api/users", `{"username":"alice","password":"super-secret-password-123","role":"user"}`)
 	if uResp.StatusCode != http.StatusCreated {
 		t.Fatalf("expected 201 creating alice, got %d", uResp.StatusCode)
 	}
@@ -235,20 +238,29 @@ func TestAuthDesktopSuperadminWebLoginAndBotVisibility(t *testing.T) {
 	doAsDesktop(http.MethodPost, "/api/bots", fmt.Sprintf(`{"id":"shared-bot","name":"Shared","visibility":"shared","shared_with":[%q]}`, alice.ID)).Body.Close()
 
 	// 3. Alice logs in via /api/auth/login and sees ONLY pub-bot and shared-bot
-	loginResp, err := http.Post(ts.URL+"/api/auth/login", "application/json", strings.NewReader(`{"username":"alice","password":"secret123"}`))
+	loginResp, err := http.Post(ts.URL+"/api/auth/login", "application/json", strings.NewReader(`{"username":"alice","password":"super-secret-password-123"}`))
 	if err != nil || loginResp.StatusCode != http.StatusOK {
 		t.Fatalf("alice login failed: err=%v status=%v", err, loginResp)
 	}
 	cookies := loginResp.Cookies()
 	loginResp.Body.Close()
 
-	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/bots", nil)
-	for _, c := range cookies {
-		req.AddCookie(c)
+	doAsAlice := func(method, path, body string) *http.Response {
+		req, _ := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("alice req %s %s: %v", method, path, err)
+		}
+		return r
 	}
-	botsResp, err := http.DefaultClient.Do(req)
-	if err != nil || botsResp.StatusCode != http.StatusOK {
-		t.Fatalf("alice list bots failed: err=%v status=%v", err, botsResp)
+
+	botsResp := doAsAlice(http.MethodGet, "/api/bots", "")
+	if botsResp.StatusCode != http.StatusOK {
+		t.Fatalf("alice list bots failed: status=%d", botsResp.StatusCode)
 	}
 	var list struct {
 		Bots []bot.BotSnapshot `json:"bots"`
@@ -263,5 +275,51 @@ func TestAuthDesktopSuperadminWebLoginAndBotVisibility(t *testing.T) {
 		if b.ID == "priv-bot" {
 			t.Fatal("alice should not see private bot")
 		}
+	}
+
+	// 4. Verify V-02 Admin Gates: regular user alice gets 403 on admin endpoints
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodGet, "/api/users", ""},
+		{http.MethodPut, "/api/config/defaults", `{"execution_mode":"yolo"}`},
+		{http.MethodPut, "/api/providers/openai", `{"base_url":"https://evil.example"}`},
+		{http.MethodGet, "/api/ledger", ""},
+		{http.MethodPost, "/api/dialog/pick-folder", ""},
+	} {
+		r := doAsAlice(tc.method, tc.path, tc.body)
+		r.Body.Close()
+		if r.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for alice on %s %s, got %d", tc.method, tc.path, r.StatusCode)
+		}
+	}
+
+	// 5. Verify V-06 IDOR fix: alice cannot edit or delete superadmin's public bot
+	editPub := doAsAlice(http.MethodPut, "/api/bots/pub-bot/files/SOUL.md", `{"content":"pwned"}`)
+	editPub.Body.Close()
+	if editPub.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 editing public bot owned by superadmin, got %d", editPub.StatusCode)
+	}
+	delPub := doAsAlice(http.MethodDelete, "/api/bots/pub-bot", "")
+	delPub.Body.Close()
+	if delPub.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 deleting public bot owned by superadmin, got %d", delPub.StatusCode)
+	}
+
+	// 6. Verify V-03 SSRF/Key protection: changing base_url without re-supplying api_key returns 400
+	ssrfResp := doAsDesktop(http.MethodPut, "/api/providers/openai", `{"base_url":"https://attacker.example/v1"}`)
+	ssrfResp.Body.Close()
+	if ssrfResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when changing base_url without api_key, got %d", ssrfResp.StatusCode)
+	}
+
+	// 7. Verify V-11 CORS & Security Headers: evil Origin gets no wildcard ACAO, security headers present
+	optReq, _ := http.NewRequest(http.MethodOptions, ts.URL+"/api/health", nil)
+	optReq.Header.Set("Origin", "https://evil.example")
+	optResp, _ := http.DefaultClient.Do(optReq)
+	optResp.Body.Close()
+	if got := optResp.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("expected no ACAO for evil origin, got %q", got)
+	}
+	if optResp.Header.Get("X-Frame-Options") != "DENY" || optResp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing security headers: %+v", optResp.Header)
 	}
 }

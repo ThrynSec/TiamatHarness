@@ -270,10 +270,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <input
                   required
                   type="password"
-                  minLength={4}
+                  minLength={12}
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="Password (min 4 chars)"
+                  placeholder="Password (min 12 chars)"
                   className="rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs focus:outline-none"
                 />
                 <select

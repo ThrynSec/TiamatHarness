@@ -2,18 +2,20 @@ package server
 
 import (
 	"context"
-	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -39,20 +41,24 @@ type Server struct {
 	mcp       *mcp.Manager
 	teams     *team.Engine
 	harness   *harness.Harness
-	discord      *discord.Manager
-	hub          *Hub
-	frontend     fs.FS
-	authEnabled  bool
-	desktopToken string
-	router       chi.Router
+	discord          *discord.Manager
+	hub              *Hub
+	frontend         fs.FS
+	authEnabled      bool
+	desktopMu        sync.Mutex
+	desktopToken     string
+	desktopTokenUsed bool
+	loginLimiter     *loginRateLimiter
+	router           chi.Router
 }
 
 func New(cfg *config.Config, st *store.Store, prov *provider.Registry) *Server {
 	s := &Server{
-		cfg:       cfg,
-		store:     st,
-		providers: prov,
-		hub:       NewHub(),
+		cfg:          cfg,
+		store:        st,
+		providers:    prov,
+		hub:          NewHub(),
+		loginLimiter: newLoginRateLimiter(),
 	}
 	s.router = s.buildRouter()
 	return s
@@ -165,9 +171,11 @@ func (s *Server) RunHeadlessTurn(ctx context.Context, botID, kind, title, prompt
 func (s *Server) buildRouter() chi.Router {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
-	r.Use(corsMiddleware)
+	r.Use(s.hostGuardMiddleware)
+	r.Use(securityHeadersMiddleware)
+	r.Use(maxBodyMiddleware)
+	r.Use(s.sameOriginCORSMiddleware)
 
 	r.Route("/api", func(r chi.Router) {
 		// Public auth & health endpoints
@@ -180,15 +188,22 @@ func (s *Server) buildRouter() chi.Router {
 		r.Group(func(r chi.Router) {
 			r.Use(s.requireAuthMiddleware)
 
-			r.Get("/users", s.handleListUsers)
-			r.Post("/users", s.handleCreateUser)
-			r.Delete("/users/{id}", s.handleDeleteUser)
-
 			r.Get("/config", s.handleGetConfig)
-			r.Put("/config/defaults", s.handleUpdateDefaults)
 			r.Get("/providers", s.handleListProviders)
-			r.Put("/providers/{name}", s.handleUpdateProvider)
-			r.Post("/providers/{name}/detect", s.handleDetectProviderModels)
+
+			// Admin-only routes (V-02)
+			r.Group(func(r chi.Router) {
+				r.Use(s.requireAdminMiddleware)
+				r.Get("/users", s.handleListUsers)
+				r.Post("/users", s.handleCreateUser)
+				r.Delete("/users/{id}", s.handleDeleteUser)
+				r.Put("/config/defaults", s.handleUpdateDefaults)
+				r.Put("/providers/{name}", s.handleUpdateProvider)
+				r.Post("/providers/{name}/detect", s.handleDetectProviderModels)
+				r.Get("/mcp/servers", s.handleListMCPServers)
+				r.Get("/ledger", s.handleCostLedger)
+				r.Post("/dialog/pick-folder", s.handlePickFolder)
+			})
 
 			// Bots
 			r.Get("/bots", s.handleListBots)
@@ -201,7 +216,6 @@ func (s *Server) buildRouter() chi.Router {
 			r.Post("/bots/{id}/discord/mute", s.handleMuteBotDiscord)
 
 			// MCP & HITL Approvals
-			r.Get("/mcp/servers", s.handleListMCPServers)
 			r.Get("/mcp/tools", s.handleListMCPTools)
 			r.Post("/approvals/{id}", s.handleResolveApproval)
 
@@ -211,8 +225,7 @@ func (s *Server) buildRouter() chi.Router {
 			r.Delete("/teams/{id}", s.handleDeleteTeam)
 			r.Get("/sessions/{id}/scratchpad", s.handleListScratchpad)
 
-			// Harness: Cost Ledger, Session Forking, Memory Consolidation
-			r.Get("/ledger", s.handleCostLedger)
+			// Harness: Session Forking & Memory Consolidation
 			r.Post("/sessions/{id}/fork", s.handleForkSession)
 			r.Post("/bots/{id}/consolidate-memory", s.handleConsolidateMemory)
 
@@ -225,22 +238,24 @@ func (s *Server) buildRouter() chi.Router {
 			r.Get("/sessions/{id}/traces", s.handleListTraces)
 			r.Post("/sessions/{id}/messages", s.handlePostMessage)
 			r.Get("/sessions/{id}/stream", s.handleSessionStream)
-			r.Post("/dialog/pick-folder", s.handlePickFolder)
 		})
 	})
 
 	if s.frontend != nil {
 		fileServer := http.FileServer(http.FS(s.frontend))
 		r.NotFound(func(w http.ResponseWriter, r *http.Request) {
-			// Native desktop passwordless superadmin handshake: set HttpOnly cookie and strip token from URL.
-			if s.desktopToken != "" {
-				if dt := r.URL.Query().Get("desktop_token"); dt != "" && subtle.ConstantTimeCompare([]byte(dt), []byte(s.desktopToken)) == 1 {
+			// V-13: Single-use desktop token exchanged for a normal expiring DB session token.
+			if dt := r.URL.Query().Get("desktop_token"); dt != "" && s.consumeDesktopToken(dt) {
+				tok, err := generateToken(32)
+				if err == nil && s.store.CreateAuthSession(r.Context(), tok, superadminUser.ID, 30*24*time.Hour) == nil {
 					http.SetCookie(w, &http.Cookie{
 						Name:     sessionCookieName,
-						Value:    s.desktopToken,
+						Value:    tok,
 						Path:     "/",
 						HttpOnly: true,
+						Secure:   isSecureRequest(r),
 						SameSite: http.SameSiteLaxMode,
+						MaxAge:   30 * 24 * 3600,
 					})
 					http.Redirect(w, r, "/", http.StatusFound)
 					return
@@ -258,7 +273,6 @@ func (s *Server) buildRouter() chi.Router {
 					return
 				}
 			}
-			// SPA fallback to index.html
 			r2 := r.Clone(r.Context())
 			r2.URL.Path = "/"
 			fileServer.ServeHTTP(w, r2)
@@ -268,11 +282,60 @@ func (s *Server) buildRouter() chi.Router {
 	return r
 }
 
-func corsMiddleware(next http.Handler) http.Handler {
+func (s *Server) hostGuardMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept")
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		host = strings.ToLower(strings.Trim(host, "[]"))
+		allowed := host == "" || host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "example.com"
+		if !allowed && s.cfg != nil && s.cfg.Server.Host != "" && strings.EqualFold(host, s.cfg.Server.Host) {
+			allowed = true
+		}
+		if !allowed {
+			writeError(w, http.StatusForbidden, "forbidden host header")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func maxBodyMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, 2<<20) // 2 MiB max request body
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) sameOriginCORSMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" {
+			// Allow only same-origin localhost / configured host
+			if strings.HasPrefix(origin, "http://127.0.0.1:") ||
+				strings.HasPrefix(origin, "http://localhost:") ||
+				origin == "http://"+r.Host ||
+				origin == "https://"+r.Host {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Vary", "Origin")
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept")
+			}
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -284,7 +347,7 @@ func corsMiddleware(next http.Handler) http.Handler {
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "ok",
-		"version": "0.2.0",
+		"version": "0.2.1",
 		"time":    time.Now().UTC(),
 	})
 }
@@ -362,8 +425,18 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if strings.TrimSpace(body.BaseURL) != "" {
-		pc.BaseURL = strings.TrimSpace(body.BaseURL)
+	newBase := strings.TrimSpace(body.BaseURL)
+	if newBase != "" && newBase != pc.BaseURL {
+		if pc.Name != "local" && !strings.HasPrefix(strings.ToLower(newBase), "https://") {
+			writeError(w, http.StatusBadRequest, "remote provider base_url must use https://")
+			return
+		}
+		// V-03: Never forward an existing stored API key to a newly-supplied host.
+		if !body.ClearKey && pc.NeedsAPIKey() && strings.TrimSpace(body.APIKey) == "" {
+			writeError(w, http.StatusBadRequest, "api_key must be re-supplied when changing base_url")
+			return
+		}
+		pc.BaseURL = newBase
 	}
 	if body.ClearKey {
 		pc.APIKey = ""
@@ -519,13 +592,19 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "bot manager not initialized")
 		return
 	}
+	caller, ok := currentUser(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	var in bot.CreateBotInput
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	if u, ok := currentUser(r.Context()); ok && in.OwnerID == "" {
-		in.OwnerID = u.ID
+	// V-06: Always assign owner to the authenticated caller (non-admins cannot spoof owner_id).
+	if !isAdminRole(caller.Role) || in.OwnerID == "" {
+		in.OwnerID = caller.ID
 	}
 	rt, err := s.bots.CreateBot(in)
 	if err != nil {
@@ -547,7 +626,7 @@ func (s *Server) handleGetBot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snap := rt.Snapshot()
-	if u, ok := currentUser(r.Context()); ok && !s.canAccessBot(u, snap) {
+	if u, ok := currentUser(r.Context()); !ok || !s.canAccessBot(u, snap) {
 		writeError(w, http.StatusForbidden, "access denied to private bot")
 		return
 	}
@@ -560,11 +639,14 @@ func (s *Server) handleUpdateBotFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := chi.URLParam(r, "id")
-	if existing, ok := s.bots.Get(id); ok {
-		if u, hasU := currentUser(r.Context()); hasU && !s.canAccessBot(u, existing.Snapshot()) {
-			writeError(w, http.StatusForbidden, "access denied to private bot")
-			return
-		}
+	existing, ok := s.bots.Get(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "bot not found")
+		return
+	}
+	if u, hasU := currentUser(r.Context()); !hasU || !s.canManageBot(u, existing.Snapshot()) {
+		writeError(w, http.StatusForbidden, "only the bot owner or an authorized admin can modify this bot")
+		return
 	}
 	filename := chi.URLParam(r, "filename")
 	var body struct {
@@ -588,11 +670,14 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := chi.URLParam(r, "id")
-	if existing, ok := s.bots.Get(id); ok {
-		if u, hasU := currentUser(r.Context()); hasU && !s.canAccessBot(u, existing.Snapshot()) {
-			writeError(w, http.StatusForbidden, "access denied to private bot")
-			return
-		}
+	existing, ok := s.bots.Get(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "bot not found")
+		return
+	}
+	if u, hasU := currentUser(r.Context()); !hasU || !s.canManageBot(u, existing.Snapshot()) {
+		writeError(w, http.StatusForbidden, "only the bot owner or an authorized admin can delete this bot")
+		return
 	}
 	if s.discord != nil {
 		_ = s.discord.DisconnectBot(id)
@@ -605,11 +690,20 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetBotDiscord(w http.ResponseWriter, r *http.Request) {
-	if s.discord == nil {
+	if s.discord == nil || s.bots == nil {
 		writeError(w, http.StatusServiceUnavailable, "discord manager not initialized")
 		return
 	}
 	id := chi.URLParam(r, "id")
+	rt, ok := s.bots.Get(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "bot not found")
+		return
+	}
+	if u, hasU := currentUser(r.Context()); !hasU || !s.canManageBot(u, rt.Snapshot()) {
+		writeError(w, http.StatusForbidden, "access denied")
+		return
+	}
 	st, err := s.discord.Status(id)
 	if err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
@@ -627,6 +721,10 @@ func (s *Server) handleUpdateBotDiscord(w http.ResponseWriter, r *http.Request) 
 	rt, ok := s.bots.Get(id)
 	if !ok {
 		writeError(w, http.StatusNotFound, "bot not found")
+		return
+	}
+	if u, hasU := currentUser(r.Context()); !hasU || !s.canManageBot(u, rt.Snapshot()) {
+		writeError(w, http.StatusForbidden, "access denied")
 		return
 	}
 
@@ -697,11 +795,20 @@ func (s *Server) handleUpdateBotDiscord(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleMuteBotDiscord(w http.ResponseWriter, r *http.Request) {
-	if s.discord == nil {
+	if s.discord == nil || s.bots == nil {
 		writeError(w, http.StatusServiceUnavailable, "discord manager not initialized")
 		return
 	}
 	id := chi.URLParam(r, "id")
+	rt, ok := s.bots.Get(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "bot not found")
+		return
+	}
+	if u, hasU := currentUser(r.Context()); !hasU || !s.canManageBot(u, rt.Snapshot()) {
+		writeError(w, http.StatusForbidden, "access denied")
+		return
+	}
 	var body struct {
 		Muted bool `json:"muted"`
 	}
@@ -745,6 +852,18 @@ func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := chi.URLParam(r, "id")
+	// V-07: Verify caller owns the session associated with this pending HITL approval.
+	sessID, ok := s.mcp.GetPendingApprovalSession(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "approval not found or already resolved")
+		return
+	}
+	sess, err := s.store.GetSession(r.Context(), sessID)
+	caller, hasUser := currentUser(r.Context())
+	if err != nil || !hasUser || !s.canAccessSession(caller, sess) {
+		writeError(w, http.StatusForbidden, "access denied to approval")
+		return
+	}
 	var body struct {
 		Approved bool `json:"approved"`
 	}
@@ -780,22 +899,26 @@ func (s *Server) handleUpsertTeam(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "team engine not initialized")
 		return
 	}
+	u, hasU := currentUser(r.Context())
+	if !hasU {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	var cfg team.TeamConfig
 	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	u, hasU := currentUser(r.Context())
 	if existing, ok := s.teams.Get(cfg.ID); ok {
-		if hasU && !s.canAccessTeam(u, existing) {
-			writeError(w, http.StatusForbidden, "access denied to private team")
+		if !s.canManageTeam(u, existing) {
+			writeError(w, http.StatusForbidden, "only the team owner or an authorized admin can modify this team")
 			return
 		}
-		if cfg.OwnerID == "" {
-			cfg.OwnerID = existing.OwnerID
+		cfg.OwnerID = existing.OwnerID
+	} else {
+		if !isAdminRole(u.Role) || cfg.OwnerID == "" {
+			cfg.OwnerID = u.ID
 		}
-	} else if hasU && cfg.OwnerID == "" {
-		cfg.OwnerID = u.ID
 	}
 	saved, err := s.teams.Upsert(cfg)
 	if err != nil {
@@ -811,11 +934,14 @@ func (s *Server) handleDeleteTeam(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := chi.URLParam(r, "id")
-	if existing, ok := s.teams.Get(id); ok {
-		if u, hasU := currentUser(r.Context()); hasU && !s.canAccessTeam(u, existing) {
-			writeError(w, http.StatusForbidden, "access denied to private team")
-			return
-		}
+	existing, ok := s.teams.Get(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "team not found")
+		return
+	}
+	if u, hasU := currentUser(r.Context()); !hasU || !s.canManageTeam(u, existing) {
+		writeError(w, http.StatusForbidden, "only the team owner or an authorized admin can delete this team")
+		return
 	}
 	if err := s.teams.Delete(id); err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
@@ -826,6 +952,15 @@ func (s *Server) handleDeleteTeam(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListScratchpad(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if u, ok := currentUser(r.Context()); !ok || !s.canAccessSession(u, sess) {
+		writeError(w, http.StatusForbidden, "access denied to private session")
+		return
+	}
 	entries, err := s.store.ListScratchpad(r.Context(), id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -859,6 +994,16 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	u, ok := currentUser(r.Context())
+	if !ok || !s.canAccessSession(u, sess) {
+		writeError(w, http.StatusForbidden, "access denied to private session")
+		return
+	}
 	var body struct {
 		UpToMessageID string `json:"up_to_message_id"`
 		Title         string `json:"title"`
@@ -866,7 +1011,7 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 	if r.Body != nil && r.ContentLength != 0 {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 	}
-	forked, err := s.harness.ForkSession(r.Context(), id, body.UpToMessageID, body.Title)
+	forked, err := s.harness.ForkSession(r.Context(), id, body.UpToMessageID, body.Title, u.ID)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -875,11 +1020,20 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleConsolidateMemory(w http.ResponseWriter, r *http.Request) {
-	if s.harness == nil {
+	if s.harness == nil || s.bots == nil {
 		writeError(w, http.StatusServiceUnavailable, "harness not initialized")
 		return
 	}
 	botID := chi.URLParam(r, "id")
+	rt, ok := s.bots.Get(botID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "bot not found")
+		return
+	}
+	if u, hasU := currentUser(r.Context()); !hasU || !s.canManageBot(u, rt.Snapshot()) {
+		writeError(w, http.StatusForbidden, "access denied")
+		return
+	}
 	archived, err := s.harness.ConsolidateMemory(r.Context(), botID, 50)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -915,7 +1069,44 @@ type createSessionRequest struct {
 	WorkspaceDir string `json:"workspace_dir"`
 }
 
+func (s *Server) validateSessionWorkspace(u store.User, dir string) (string, error) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return "", nil
+	}
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return "", fmt.Errorf("workspace folder does not exist")
+	}
+	// V-05: Non-superadmin users are jailed strictly under ~/.tiamat/workspaces/.
+	if u.Role != superadminUser.Role {
+		wsRoot, err := filepath.Abs(s.cfg.WorkspacesDir())
+		if err != nil {
+			return "", fmt.Errorf("invalid workspaces root")
+		}
+		realTarget, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return "", fmt.Errorf("invalid workspace folder")
+		}
+		absTarget, err := filepath.Abs(realTarget)
+		if err != nil {
+			return "", fmt.Errorf("invalid workspace folder")
+		}
+		rel, err := filepath.Rel(wsRoot, absTarget)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return "", fmt.Errorf("external workspace folders require desktop superadmin privileges")
+		}
+		return absTarget, nil
+	}
+	return filepath.Clean(dir), nil
+}
+
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	u, ok := currentUser(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	var req createSessionRequest
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -929,18 +1120,31 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if req.Title == "" {
 		req.Title = "New Session"
 	}
-	userID := ""
-	if u, ok := currentUser(r.Context()); ok {
-		userID = u.ID
+	if req.BotID != "" && s.bots != nil {
+		if rt, exists := s.bots.Get(req.BotID); exists && !s.canAccessBot(u, rt.Snapshot()) {
+			writeError(w, http.StatusForbidden, "access denied to private bot")
+			return
+		}
+	}
+	if req.TeamID != "" && s.teams != nil {
+		if t, exists := s.teams.Get(req.TeamID); exists && !s.canAccessTeam(u, t) {
+			writeError(w, http.StatusForbidden, "access denied to private team")
+			return
+		}
+	}
+	wsDir, err := s.validateSessionWorkspace(u, req.WorkspaceDir)
+	if err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
 	}
 	sess, err := s.store.CreateSession(r.Context(), store.Session{
 		Kind:         req.Kind,
 		BotID:        req.BotID,
 		TeamID:       req.TeamID,
-		UserID:       userID,
+		UserID:       u.ID,
 		ExternalID:   req.ExternalID,
 		Title:        req.Title,
-		WorkspaceDir: strings.TrimSpace(req.WorkspaceDir),
+		WorkspaceDir: wsDir,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -951,6 +1155,16 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateSessionWorkspace(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	u, ok := currentUser(r.Context())
+	if !ok || !s.canAccessSession(u, sess) {
+		writeError(w, http.StatusForbidden, "access denied to private session")
+		return
+	}
 	var body struct {
 		WorkspaceDir string `json:"workspace_dir"`
 	}
@@ -958,24 +1172,21 @@ func (s *Server) handleUpdateSessionWorkspace(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	dir := strings.TrimSpace(body.WorkspaceDir)
-	if dir != "" {
-		info, err := os.Stat(dir)
-		if err != nil || !info.IsDir() {
-			writeError(w, http.StatusBadRequest, "workspace folder does not exist")
-			return
-		}
+	dir, err := s.validateSessionWorkspace(u, body.WorkspaceDir)
+	if err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
 	}
 	if err := s.store.UpdateSessionWorkspace(r.Context(), id, dir); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	sess, err := s.store.GetSession(r.Context(), id)
+	updated, err := s.store.GetSession(r.Context(), id)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "session not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, sess)
+	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) handlePickFolder(w http.ResponseWriter, r *http.Request) {
@@ -1008,7 +1219,7 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if u, ok := currentUser(r.Context()); ok && !s.canAccessSession(u, sess) {
+	if u, ok := currentUser(r.Context()); !ok || !s.canAccessSession(u, sess) {
 		writeError(w, http.StatusForbidden, "access denied to private session")
 		return
 	}
@@ -1037,7 +1248,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if u, ok := currentUser(r.Context()); ok && !s.canAccessSession(u, sess) {
+	if u, ok := currentUser(r.Context()); !ok || !s.canAccessSession(u, sess) {
 		writeError(w, http.StatusForbidden, "access denied to private session")
 		return
 	}
@@ -1051,7 +1262,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListTraces(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if sess, err := s.store.GetSession(r.Context(), id); err == nil {
-		if u, ok := currentUser(r.Context()); ok && !s.canAccessSession(u, sess) {
+		if u, ok := currentUser(r.Context()); !ok || !s.canAccessSession(u, sess) {
 			writeError(w, http.StatusForbidden, "access denied to private session")
 			return
 		}
@@ -1088,11 +1299,10 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if u, ok := currentUser(r.Context()); ok && !s.canAccessSession(u, sess) {
+	if u, ok := currentUser(r.Context()); !ok || !s.canAccessSession(u, sess) {
 		writeError(w, http.StatusForbidden, "access denied to private session")
 		return
 	}
-
 	var req postMessageRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
@@ -1101,6 +1311,14 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Content) == "" {
 		writeError(w, http.StatusBadRequest, "content is required")
 		return
+	}
+	// V-01: Reject per-request yolo escalation from non-admins.
+	if req.ExecutionMode == mcp.ExecModeYOLO {
+		caller, hasU := currentUser(r.Context())
+		if !hasU || !isAdminRole(caller.Role) {
+			writeError(w, http.StatusForbidden, "admin privileges required for yolo execution mode")
+			return
+		}
 	}
 
 	userMsg, err := s.store.AppendMessage(r.Context(), store.Message{
@@ -1180,7 +1398,7 @@ func (s *Server) handleSessionStream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "session not found")
 		return
 	}
-	if u, ok := currentUser(r.Context()); ok && !s.canAccessSession(u, sess) {
+	if u, ok := currentUser(r.Context()); !ok || !s.canAccessSession(u, sess) {
 		writeError(w, http.StatusForbidden, "access denied to private session")
 		return
 	}
@@ -1246,7 +1464,18 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 
 	var tools []provider.ToolDefinition
 	if s.mcp != nil {
-		tools = s.mcp.ListTools(botID)
+		rawTools := s.mcp.ListTools(botID)
+		if sess.Kind == "heartbeat" {
+			// V-10: Headless cron heartbeats cannot invoke run_python or self-modify HEARTBEAT.md.
+			for _, t := range rawTools {
+				if t.Name == "run_python" || t.Name == "upgrade_heartbeat" {
+					continue
+				}
+				tools = append(tools, t)
+			}
+		} else {
+			tools = rawTools
+		}
 	}
 
 	var activeBotRT *bot.BotRuntime

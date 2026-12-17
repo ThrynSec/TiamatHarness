@@ -6,19 +6,26 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/time/rate"
 
 	"tiamat-harness/internal/bot"
 	"tiamat-harness/internal/store"
 	"tiamat-harness/internal/team"
 )
 
-const sessionCookieName = "tiamat_session"
+const (
+	sessionCookieName = "tiamat_session"
+	minPasswordLength = 12
+)
 
 var superadminUser = store.User{
 	ID:       "superadmin",
@@ -37,16 +44,66 @@ func isAdminRole(role string) bool {
 	return role == "superadmin" || role == "admin"
 }
 
-func generateToken(numBytes int) string {
+func isSecureRequest(r *http.Request) bool {
+	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+func generateToken(numBytes int) (string, error) {
 	b := make([]byte, numBytes)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generate random token: %w", err)
+	}
+	return hex.EncodeToString(b), nil
+}
+
+type loginRateLimiter struct {
+	mu       sync.Mutex
+	limiters map[string]*rate.Limiter
+}
+
+func newLoginRateLimiter() *loginRateLimiter {
+	return &loginRateLimiter{limiters: make(map[string]*rate.Limiter)}
+}
+
+func (l *loginRateLimiter) allow(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.limiters) > 4096 {
+		l.limiters = make(map[string]*rate.Limiter)
+	}
+	lim, ok := l.limiters[key]
+	if !ok {
+		// 1 attempt every 6 seconds, burst of 10
+		lim = rate.NewLimiter(rate.Every(6*time.Second), 10)
+		l.limiters[key] = lim
+	}
+	return lim.Allow()
 }
 
 func (s *Server) EnableAuth(desktopToken string) {
 	s.authEnabled = true
+	s.desktopMu.Lock()
 	s.desktopToken = desktopToken
+	s.desktopTokenUsed = false
+	s.desktopMu.Unlock()
 	s.router = s.buildRouter()
+}
+
+// consumeDesktopToken validates and marks the one-time desktop handshake token as consumed.
+func (s *Server) consumeDesktopToken(candidate string) bool {
+	if candidate == "" {
+		return false
+	}
+	s.desktopMu.Lock()
+	defer s.desktopMu.Unlock()
+	if s.desktopToken == "" || s.desktopTokenUsed {
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(candidate), []byte(s.desktopToken)) != 1 {
+		return false
+	}
+	s.desktopTokenUsed = true
+	return true
 }
 
 func (s *Server) resolveRequestUser(r *http.Request) (store.User, bool) {
@@ -67,14 +124,12 @@ func (s *Server) resolveRequestUser(r *http.Request) (store.User, bool) {
 		return store.User{}, false
 	}
 
-	// Native desktop passwordless superadmin token
-	if s.desktopToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(s.desktopToken)) == 1 {
-		return superadminUser, true
-	}
-
 	authSess, err := s.store.GetAuthSession(r.Context(), token)
 	if err != nil {
 		return store.User{}, false
+	}
+	if authSess.UserID == superadminUser.ID {
+		return superadminUser, true
 	}
 	u, err := s.store.GetUserByID(r.Context(), authSess.UserID)
 	if err != nil {
@@ -92,6 +147,17 @@ func (s *Server) requireAuthMiddleware(next http.Handler) http.Handler {
 		}
 		ctx := context.WithValue(r.Context(), ctxUserKey{}, u)
 		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func (s *Server) requireAdminMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := currentUser(r.Context())
+		if !ok || !isAdminRole(caller.Role) {
+			writeError(w, http.StatusForbidden, "admin privileges required")
+			return
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 
@@ -113,6 +179,15 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		ip = r.RemoteAddr
+	}
+	if s.loginLimiter != nil && !s.loginLimiter.allow(ip) {
+		writeError(w, http.StatusTooManyRequests, "too many login attempts; please wait and try again")
+		return
+	}
+
 	var body struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -137,7 +212,11 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tok := generateToken(32)
+	tok, err := generateToken(32)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to generate session token")
+		return
+	}
 	if err := s.store.CreateAuthSession(r.Context(), tok, u.ID, 30*24*time.Hour); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to create session")
 		return
@@ -147,6 +226,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		Value:    tok,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   isSecureRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   30 * 24 * 3600,
 	})
@@ -158,15 +238,14 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
-		if c.Value != s.desktopToken {
-			_ = s.store.DeleteAuthSession(r.Context(), c.Value)
-		}
+		_ = s.store.DeleteAuthSession(r.Context(), c.Value)
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   isSecureRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})
@@ -186,8 +265,8 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
-	caller, _ := currentUser(r.Context())
-	if !isAdminRole(caller.Role) {
+	caller, ok := currentUser(r.Context())
+	if !ok || !isAdminRole(caller.Role) {
 		writeError(w, http.StatusForbidden, "admin privileges required to create users")
 		return
 	}
@@ -205,8 +284,8 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid or reserved username")
 		return
 	}
-	if len(body.Password) < 4 {
-		writeError(w, http.StatusBadRequest, "password must be at least 4 characters")
+	if len(body.Password) < minPasswordLength {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("password must be at least %d characters", minPasswordLength))
 		return
 	}
 	role := body.Role
@@ -232,8 +311,8 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
-	caller, _ := currentUser(r.Context())
-	if !isAdminRole(caller.Role) {
+	caller, ok := currentUser(r.Context())
+	if !ok || !isAdminRole(caller.Role) {
 		writeError(w, http.StatusForbidden, "admin privileges required to delete users")
 		return
 	}
@@ -253,6 +332,7 @@ func (s *Server) adminCanSeeAll(u store.User) bool {
 	return isAdminRole(u.Role) && s.cfg.Defaults.AdminSeeAll
 }
 
+// canAccessBot grants read/chat access to a bot (owner, public, shared, or opt-in admin).
 func (s *Server) canAccessBot(u store.User, snap bot.BotSnapshot) bool {
 	if s.adminCanSeeAll(u) {
 		return true
@@ -260,9 +340,9 @@ func (s *Server) canAccessBot(u store.User, snap bot.BotSnapshot) bool {
 	cfg := snap.Config
 	owner := cfg.OwnerID
 	if owner == "" {
-		owner = "superadmin"
+		owner = superadminUser.ID
 	}
-	if owner == u.ID || owner == u.Username {
+	if owner == u.ID {
 		return true
 	}
 	switch strings.ToLower(cfg.Visibility) {
@@ -270,7 +350,7 @@ func (s *Server) canAccessBot(u store.User, snap bot.BotSnapshot) bool {
 		return true
 	case "shared":
 		for _, target := range cfg.SharedWith {
-			if target == u.ID || strings.EqualFold(target, u.Username) {
+			if target == u.ID {
 				return true
 			}
 		}
@@ -278,15 +358,28 @@ func (s *Server) canAccessBot(u store.User, snap bot.BotSnapshot) bool {
 	return false
 }
 
+// canManageBot grants write/edit/delete/Discord management rights (strictly owner or opt-in admin).
+func (s *Server) canManageBot(u store.User, snap bot.BotSnapshot) bool {
+	if s.adminCanSeeAll(u) {
+		return true
+	}
+	owner := snap.Config.OwnerID
+	if owner == "" {
+		owner = superadminUser.ID
+	}
+	return owner == u.ID
+}
+
+// canAccessTeam grants read/chat access to a team (owner, public, shared, or opt-in admin).
 func (s *Server) canAccessTeam(u store.User, t team.TeamConfig) bool {
 	if s.adminCanSeeAll(u) {
 		return true
 	}
 	owner := t.OwnerID
 	if owner == "" {
-		owner = "superadmin"
+		owner = superadminUser.ID
 	}
-	if owner == u.ID || owner == u.Username {
+	if owner == u.ID {
 		return true
 	}
 	switch strings.ToLower(t.Visibility) {
@@ -294,7 +387,7 @@ func (s *Server) canAccessTeam(u store.User, t team.TeamConfig) bool {
 		return true
 	case "shared":
 		for _, target := range t.SharedWith {
-			if target == u.ID || strings.EqualFold(target, u.Username) {
+			if target == u.ID {
 				return true
 			}
 		}
@@ -302,13 +395,26 @@ func (s *Server) canAccessTeam(u store.User, t team.TeamConfig) bool {
 	return false
 }
 
+// canManageTeam grants edit/delete rights on a team (strictly owner or opt-in admin).
+func (s *Server) canManageTeam(u store.User, t team.TeamConfig) bool {
+	if s.adminCanSeeAll(u) {
+		return true
+	}
+	owner := t.OwnerID
+	if owner == "" {
+		owner = superadminUser.ID
+	}
+	return owner == u.ID
+}
+
+// canAccessSession grants access strictly to the session owner (or opt-in admin).
 func (s *Server) canAccessSession(u store.User, sess store.Session) bool {
 	if s.adminCanSeeAll(u) {
 		return true
 	}
 	owner := sess.UserID
 	if owner == "" {
-		owner = "superadmin"
+		owner = superadminUser.ID
 	}
-	return owner == u.ID || owner == u.Username
+	return owner == u.ID
 }

@@ -69,8 +69,8 @@ func TestHarnessCompactionConsolidationForkLedgerAndSandbox(t *testing.T) {
 	sess, _ := st.CreateSession(ctx, store.Session{Kind: "bot_chat", BotID: "bot-1", Title: "Orig"})
 	m1, _ := st.AppendMessage(ctx, store.Message{SessionID: sess.ID, Role: "user", Content: "msg 1"})
 	_, _ = st.AppendMessage(ctx, store.Message{SessionID: sess.ID, Role: "assistant", Content: "msg 2"})
-	forked, err := h.ForkSession(ctx, sess.ID, m1.ID, "")
-	if err != nil || forked.ParentSessionID != sess.ID {
+	forked, err := h.ForkSession(ctx, sess.ID, m1.ID, "", "user-1")
+	if err != nil || forked.ParentSessionID != sess.ID || forked.UserID != "user-1" {
 		t.Fatalf("ForkSession failed: %+v (err=%v)", forked, err)
 	}
 	fMsgs, _ := st.ListMessages(ctx, forked.ID)

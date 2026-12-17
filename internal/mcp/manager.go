@@ -258,7 +258,7 @@ func (m *Manager) initializeAndDiscover(ctx context.Context, ms *managedServer) 
 	initReq.Params.ProtocolVersion = mcptypes.LATEST_PROTOCOL_VERSION
 	initReq.Params.ClientInfo = mcptypes.Implementation{
 		Name:    "tiamat-harness",
-		Version: "0.2.0",
+		Version: "0.2.1",
 	}
 	if _, err := ms.client.Initialize(initCtx, initReq); err != nil {
 		return fmt.Errorf("initialize mcp server %q: %w", ms.name, err)
@@ -381,15 +381,11 @@ func (m *Manager) effectiveExecutionMode(ctx context.Context) string {
 	return ExecModeExternalOnly
 }
 
-func pythonTouchesExternal(args json.RawMessage) bool {
-	lower := strings.ToLower(string(args))
-	indicators := []string{"http://", "https://", "requests", "urllib", "httpx", "aiohttp", "socket", "ftplib", "smtplib", "websocket"}
-	for _, ind := range indicators {
-		if strings.Contains(lower, ind) {
-			return true
-		}
-	}
-	return false
+var highRiskTools = map[string]bool{
+	"run_python":        true,
+	"workspace_write":   true,
+	"upgrade_skills":    true,
+	"upgrade_heartbeat": true,
 }
 
 func (m *Manager) enforceExecutionPolicy(ctx context.Context, botID, sessionID, toolName string, explicitlyRequiresApproval, isExternal bool, args json.RawMessage) error {
@@ -398,6 +394,10 @@ func (m *Manager) enforceExecutionPolicy(ctx context.Context, botID, sessionID, 
 	case ExecModeYOLO:
 		return nil
 	case ExecModeTeamLead:
+		// High-risk host/persistence tools must never be auto-approved solely by an LLM leader; escalate to human.
+		if highRiskTools[toolName] {
+			return m.waitForApproval(ctx, botID, sessionID, toolName, args)
+		}
 		m.mu.RLock()
 		authFn := m.leaderAuthorizer
 		m.mu.RUnlock()
@@ -413,7 +413,6 @@ func (m *Manager) enforceExecutionPolicy(ctx context.Context, botID, sessionID, 
 				return nil
 			}
 		}
-		// Outside a team session, fall back to user approval.
 		return m.waitForApproval(ctx, botID, sessionID, toolName, args)
 	case ExecModePromptEach:
 		return m.waitForApproval(ctx, botID, sessionID, toolName, args)
@@ -437,8 +436,7 @@ func (m *Manager) Execute(ctx context.Context, botID, sessionID, toolName string
 	bt, isBuiltin := m.builtins[toolName]
 	m.mu.RUnlock()
 	if isBuiltin {
-		isExt := toolName == "run_python" && pythonTouchesExternal(args)
-		if err := m.enforceExecutionPolicy(ctx, botID, sessionID, toolName, bt.requiresApproval, isExt, args); err != nil {
+		if err := m.enforceExecutionPolicy(ctx, botID, sessionID, toolName, bt.requiresApproval, false, args); err != nil {
 			return "", err
 		}
 		return bt.handler(ctx, botID, sessionID, args)
@@ -545,6 +543,17 @@ func (m *Manager) waitForApproval(ctx context.Context, botID, sessionID, toolNam
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// GetPendingApprovalSession returns the sessionID owning a pending HITL approval request.
+func (m *Manager) GetPendingApprovalSession(approvalID string) (string, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	req, ok := m.pendingApprovals[approvalID]
+	if !ok {
+		return "", false
+	}
+	return req.SessionID, true
 }
 
 // ResolveApproval unblocks a waiting HITL approval request.

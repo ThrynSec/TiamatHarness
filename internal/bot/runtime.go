@@ -268,11 +268,11 @@ type Manager struct {
 }
 
 func NewManager(botsDir, workspacesDir string) (*Manager, error) {
-	if err := os.MkdirAll(botsDir, 0o755); err != nil {
+	if err := os.MkdirAll(botsDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create bots dir: %w", err)
 	}
 	if workspacesDir != "" {
-		if err := os.MkdirAll(workspacesDir, 0o755); err != nil {
+		if err := os.MkdirAll(workspacesDir, 0o700); err != nil {
 			return nil, fmt.Errorf("create workspaces dir: %w", err)
 		}
 	}
@@ -360,9 +360,28 @@ func (m *Manager) StartWatching() error {
 }
 
 func (m *Manager) watchLoop() {
+	timers := make(map[string]*time.Timer)
+	var tMu sync.Mutex
+
+	scheduleReload := func(botID string) {
+		tMu.Lock()
+		if existing, ok := timers[botID]; ok {
+			existing.Stop()
+		}
+		timers[botID] = time.AfterFunc(250*time.Millisecond, func() {
+			_, _ = m.loadBotDir(botID)
+		})
+		tMu.Unlock()
+	}
+
 	for {
 		select {
 		case <-m.stopCh:
+			tMu.Lock()
+			for _, t := range timers {
+				t.Stop()
+			}
+			tMu.Unlock()
 			return
 		case evt, ok := <-m.watcher.Events:
 			if !ok {
@@ -383,7 +402,7 @@ func (m *Manager) watchLoop() {
 				continue
 			}
 			if evt.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Rename) != 0 {
-				_, _ = m.loadBotDir(botID)
+				scheduleReload(botID)
 			}
 		case _, ok := <-m.watcher.Errors:
 			if !ok {
@@ -455,7 +474,7 @@ func (m *Manager) CreateBot(in CreateBotInput) (*BotRuntime, error) {
 	if _, err := os.Stat(dir); err == nil {
 		return nil, fmt.Errorf("bot %q already exists", id)
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 
@@ -519,7 +538,7 @@ func (m *Manager) CreateBot(in CreateBotInput) (*BotRuntime, error) {
 		"SKILLS.md":    []byte(skills),
 	}
 	for fname, data := range files {
-		if err := os.WriteFile(filepath.Join(dir, fname), data, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, fname), data, 0o600); err != nil {
 			return nil, err
 		}
 	}
@@ -534,7 +553,7 @@ func (m *Manager) UpdateFile(botID, filename, content string) (*BotRuntime, erro
 	if !ok {
 		return nil, fmt.Errorf("bot %q not found", botID)
 	}
-	if err := os.WriteFile(filepath.Join(rt.Dir, filename), []byte(content), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(rt.Dir, filename), []byte(content), 0o600); err != nil {
 		return nil, err
 	}
 	return m.loadBotDir(botID)

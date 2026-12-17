@@ -92,7 +92,7 @@ func (e *Engine) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(e.teamsPath, data, 0o644)
+	return os.WriteFile(e.teamsPath, data, 0o600)
 }
 
 func (e *Engine) List() []TeamConfig {
@@ -245,6 +245,17 @@ func (e *Engine) runLeader(ctx context.Context, sess store.Session, teamCfg Team
 					}
 					if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil {
 						toolResults[idx] = provider.Message{Role: "tool", ToolCallID: call.ID, Name: call.Name, Content: "invalid args: " + err.Error()}
+						return nil
+					}
+					isMember := false
+					for _, mid := range teamCfg.MemberBotIDs {
+						if mid == args.BotID {
+							isMember = true
+							break
+						}
+					}
+					if !isMember {
+						toolResults[idx] = provider.Message{Role: "tool", ToolCallID: call.ID, Name: call.Name, Content: fmt.Sprintf("error: bot %q is not a member of team %q", args.BotID, teamCfg.ID)}
 						return nil
 					}
 					e.emit(sess.ID, "team_handoff", map[string]any{
@@ -565,11 +576,11 @@ func (e *Engine) AuthorizeToolCall(ctx context.Context, teamID, sessionID, reque
 	trimmed := strings.TrimSpace(reply)
 	if s := strings.Index(trimmed, "{"); s >= 0 {
 		if end := strings.LastIndex(trimmed, "}"); end > s {
-			_ = json.Unmarshal([]byte(trimmed[s:end+1]), &decision)
+			if err := json.Unmarshal([]byte(trimmed[s:end+1]), &decision); err != nil {
+				return false, "invalid leader authorization JSON (fail-closed)", nil
+			}
+			return decision.Approved, decision.Reason, nil
 		}
-	} else if strings.Contains(strings.ToUpper(trimmed), "APPROVE") {
-		decision.Approved = true
-		decision.Reason = trimmed
 	}
-	return decision.Approved, decision.Reason, nil
+	return false, "leader authorization response was not valid JSON (fail-closed)", nil
 }

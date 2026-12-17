@@ -40,7 +40,7 @@ func ensureConsoleAdminAccount(st *store.Store, envPassword string) error {
 		fd := int(os.Stdin.Fd())
 		reader := bufio.NewReader(os.Stdin)
 		for {
-			fmt.Print("Enter password for admin (min 4 chars): ")
+			fmt.Print("Enter password for admin (min 12 chars): ")
 			var p1, p2 string
 			if term.IsTerminal(fd) {
 				b1, err := term.ReadPassword(fd)
@@ -49,8 +49,8 @@ func ensureConsoleAdminAccount(st *store.Store, envPassword string) error {
 					return fmt.Errorf("read password: %w", err)
 				}
 				p1 = strings.TrimSpace(string(b1))
-				if len(p1) < 4 {
-					fmt.Println("Password must be at least 4 characters. Try again.")
+				if len(p1) < 12 {
+					fmt.Println("Password must be at least 12 characters. Try again.")
 					continue
 				}
 				fmt.Print("Confirm password: ")
@@ -63,8 +63,8 @@ func ensureConsoleAdminAccount(st *store.Store, envPassword string) error {
 			} else {
 				line1, _ := reader.ReadString('\n')
 				p1 = strings.TrimSpace(line1)
-				if len(p1) < 4 {
-					return fmt.Errorf("admin password must be at least 4 characters")
+				if len(p1) < 12 {
+					return fmt.Errorf("admin password must be at least 12 characters")
 				}
 				p2 = p1
 			}

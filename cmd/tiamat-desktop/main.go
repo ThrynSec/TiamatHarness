@@ -83,13 +83,19 @@ type margins struct {
 
 var origWndProc uintptr
 
+//go:nosplit
+func ncCalcParamsFromLParam(lParam uintptr) *ncCalcSizeParams {
+	// Win32 WM_NCCALCSIZE passes a native OS-allocated pointer in lParam (outside Go's GC heap).
+	return *(**ncCalcSizeParams)(unsafe.Pointer(&lParam))
+}
+
 func customWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	if msg == wmNCCalcSize && wParam != 0 {
 		// Returning 0 removes the default ~6px white non-client top border completely.
 		// When maximized, inset the client rect by the OS frame thickness so content doesn't clip off-screen.
 		zoomed, _, _ := procIsZoomed.Call(hwnd)
 		if zoomed != 0 && lParam != 0 {
-			params := (*ncCalcSizeParams)(unsafe.Pointer(lParam))
+			params := ncCalcParamsFromLParam(lParam)
 			cxFrame, _, _ := procGetSystemMetrics.Call(smCXFrame)
 			cyFrame, _, _ := procGetSystemMetrics.Call(smCYFrame)
 			pad, _, _ := procGetSystemMetrics.Call(smCXPaddedBorder)

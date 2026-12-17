@@ -8,6 +8,7 @@ import (
 	_ "embed"
 	"flag"
 	"fmt"
+	"html"
 	"io"
 	"log"
 	"net"
@@ -48,7 +49,7 @@ var (
 )
 
 const (
-	appVersion    = "0.2.0"
+	appVersion    = "0.2.1"
 	uninstallKey  = `Software\Microsoft\Windows\CurrentVersion\Uninstall\TiamatHarness`
 	imageIcon     = 1
 	lrDefault     = 0x00000040
@@ -221,16 +222,27 @@ func performUninstall(installDir string) InstallResult {
 		installDir = defaultInstallDir()
 	}
 
+	// V-04: Validate target installDir and pass via env var (zero shell interpolation / command injection).
+	cleanDir := filepath.Clean(installDir)
+	if !filepath.IsAbs(cleanDir) || len(cleanDir) <= 3 {
+		return InstallResult{OK: false, Message: "Refusing to remove invalid install directory."}
+	}
+	if _, err := os.Stat(filepath.Join(cleanDir, "tiamat.exe")); err != nil {
+		return InstallResult{OK: false, Message: "Target directory does not appear to contain Tiamat Harness."}
+	}
+
 	// Remove Desktop & Start Menu shortcuts
 	_ = os.Remove(filepath.Join(os.Getenv("USERPROFILE"), "Desktop", "Tiamat Harness.lnk"))
 	_ = os.RemoveAll(filepath.Join(os.Getenv("APPDATA"), "Microsoft", "Windows", "Start Menu", "Programs", "Tiamat Harness"))
 
 	// Remove from User PATH & Uninstall Registry
-	_ = removeFromUserPath(installDir)
+	_ = removeFromUserPath(cleanDir)
 	_ = registry.DeleteKey(registry.CURRENT_USER, uninstallKey)
 
-	// Schedule removal of install directory after this process exits (keeps ~/.tiamat user data intact!)
-	cmd := exec.Command("cmd.exe", "/C", fmt.Sprintf(`ping 127.0.0.1 -n 3 > nul & rmdir /S /Q "%s"`, installDir))
+	// Schedule removal of install directory via PowerShell -LiteralPath using env var (keeps ~/.tiamat safe).
+	ps := `Start-Sleep -Seconds 2; Remove-Item -LiteralPath $env:TIAMAT_UNINSTALL_DIR -Recurse -Force -ErrorAction SilentlyContinue`
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps)
+	cmd.Env = append(os.Environ(), "TIAMAT_UNINSTALL_DIR="+cleanDir)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	_ = cmd.Start()
 
@@ -314,7 +326,7 @@ func buildInstallerHTML(isUninstall bool, defDir string) string {
 	if isUninstall {
 		mode = "uninstall"
 	}
-	escapedDir := strings.ReplaceAll(defDir, `\`, `\\`)
+	escapedDir := html.EscapeString(defDir)
 	return fmt.Sprintf(`<!doctype html>
 <html lang="en">
 <head>
@@ -472,9 +484,7 @@ func buildInstallerHTML(isUninstall bool, defDir string) string {
   }
 
   async function launchAndClose() {
-    if (installedExe) {
-      await window.setupLaunch(installedExe);
-    }
+    await window.setupLaunch();
     window.setupClose();
   }
 </script>
@@ -507,7 +517,11 @@ func main() {
 	go httpSrv.Serve(ln)
 	defer httpSrv.Close()
 
-	dataPath := filepath.Join(os.TempDir(), "tiamat-setup-webview2")
+	dataPath, err := os.MkdirTemp("", "tiamat-setup-*")
+	if err != nil {
+		log.Fatalf("create installer temp dir: %v", err)
+	}
+	defer os.RemoveAll(dataPath)
 
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
 		AutoFocus: true,
@@ -528,6 +542,8 @@ func main() {
 	hwnd := uintptr(unsafe.Pointer(w.Window()))
 	applyFramelessAndIcon(hwnd)
 
+	var lastInstalledExe string
+
 	_ = w.Bind("setupDrag", func() {
 		w.Dispatch(func() {
 			procReleaseCapture.Call()
@@ -540,14 +556,21 @@ func main() {
 		})
 	})
 	_ = w.Bind("setupInstall", func(opts InstallOptions) InstallResult {
-		return performInstall(opts)
+		res := performInstall(opts)
+		if res.OK && res.ExePath != "" {
+			lastInstalledExe = res.ExePath
+		}
+		return res
 	})
 	_ = w.Bind("setupUninstall", func() InstallResult {
 		return performUninstall("")
 	})
-	_ = w.Bind("setupLaunch", func(exePath string) {
-		cmd := exec.Command(exePath)
-		_ = cmd.Start()
+	// V-16: Zero-arg setupLaunch launches only the Go-tracked installed executable.
+	_ = w.Bind("setupLaunch", func() {
+		if lastInstalledExe != "" {
+			cmd := exec.Command(lastInstalledExe)
+			_ = cmd.Start()
+		}
 	})
 
 	w.SetSize(580, 460, webview2.HintFixed)

@@ -470,8 +470,18 @@ func (a *BotAdapter) RunAmbientRead(ctx context.Context, guildID, channelID stri
 			act.Action = "pass"
 		}
 	case "update_memory":
-		if strings.TrimSpace(act.Fact) != "" {
+		// V-19: Only allow ambient memory writes if an admin participated in the unread batch.
+		hasAdmin := false
+		for _, m := range unread {
+			if a.IsAdmin(m.AuthorID) {
+				hasAdmin = true
+				break
+			}
+		}
+		if hasAdmin && strings.TrimSpace(act.Fact) != "" {
 			_ = a.botRT.AppendMemory(act.Fact)
+		} else {
+			act.Action = "pass"
 		}
 	default:
 		act.Action = "pass"

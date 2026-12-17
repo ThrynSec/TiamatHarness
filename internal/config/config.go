@@ -230,7 +230,7 @@ func EnsureWorkspace(homeDir string) error {
 		filepath.Join(homeDir, "workspaces"),
 	}
 	for _, d := range dirs {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(d, 0o700); err != nil {
 			return fmt.Errorf("create workspace dir %s: %w", d, err)
 		}
 	}
@@ -292,7 +292,7 @@ func Save(cfg *Config) error {
 		return fmt.Errorf("marshal config: %w", err)
 	}
 	cfgPath := filepath.Join(cfg.HomeDir, "config.yaml")
-	if err := os.WriteFile(cfgPath, data, 0o644); err != nil {
+	if err := os.WriteFile(cfgPath, data, 0o600); err != nil {
 		return fmt.Errorf("write config %s: %w", cfgPath, err)
 	}
 	return nil

@@ -128,7 +128,7 @@ func (h *Harness) RegisterBuiltinTools(mm *mcp.Manager) {
 			},
 			"required": ["content"]
 		}`),
-	}, false, func(ctx context.Context, botID, sessionID string, args json.RawMessage) (string, error) {
+	}, true, func(ctx context.Context, botID, sessionID string, args json.RawMessage) (string, error) {
 		var in struct {
 			Mode    string `json:"mode"`
 			Title   string `json:"title"`
@@ -154,7 +154,7 @@ func (h *Harness) RegisterBuiltinTools(mm *mcp.Manager) {
 				"content": {"type": "string", "description": "Full Markdown content (used only in replace mode)"}
 			}
 		}`),
-	}, false, func(ctx context.Context, botID, sessionID string, args json.RawMessage) (string, error) {
+	}, true, func(ctx context.Context, botID, sessionID string, args json.RawMessage) (string, error) {
 		var in struct {
 			Mode          string `json:"mode"`
 			Name          string `json:"name"`
@@ -171,7 +171,7 @@ func (h *Harness) RegisterBuiltinTools(mm *mcp.Manager) {
 
 	mm.RegisterBuiltin(provider.ToolDefinition{
 		Name:        "run_python",
-		Description: "Execute a Python snippet inside the session's active workspace directory (subject to the user's Execution Mode policy).",
+		Description: "Execute a Python snippet inside the session's active workspace directory (requires approval unless YOLO mode is enabled by an admin).",
 		Parameters: json.RawMessage(`{
 			"type": "object",
 			"properties": {
@@ -179,7 +179,7 @@ func (h *Harness) RegisterBuiltinTools(mm *mcp.Manager) {
 			},
 			"required": ["code"]
 		}`),
-	}, false, func(ctx context.Context, botID, sessionID string, args json.RawMessage) (string, error) {
+	}, true, func(ctx context.Context, botID, sessionID string, args json.RawMessage) (string, error) {
 		var in struct {
 			Code string `json:"code"`
 		}
@@ -190,13 +190,14 @@ func (h *Harness) RegisterBuiltinTools(mm *mcp.Manager) {
 	})
 }
 
-// RunPython executes a Python script inside the session's active workspace directory with a 30s timeout.
+// RunPython executes a Python script in isolated mode (-I) with scrubbed environment variables
+// inside the session's active workspace directory with a 30s timeout.
 func (h *Harness) RunPython(ctx context.Context, botID, sessionID, code string) (string, error) {
 	if strings.TrimSpace(code) == "" {
 		return "", fmt.Errorf("code is required")
 	}
 	workDir := h.sessionWorkspaceRoot(ctx, botID, sessionID)
-	if err := os.MkdirAll(workDir, 0o755); err != nil {
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		return "", err
 	}
 	pyBin := "python"
@@ -209,8 +210,16 @@ func (h *Harness) RunPython(ctx context.Context, botID, sessionID, code string) 
 	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, pyBin, "-c", code)
+	// -I runs Python in isolated mode; scrub cmd.Env so host API keys/secrets are never leaked.
+	cmd := exec.CommandContext(runCtx, pyBin, "-I", "-c", code)
 	cmd.Dir = workDir
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"SYSTEMROOT=" + os.Getenv("SYSTEMROOT"),
+		"TEMP=" + workDir,
+		"TMP=" + workDir,
+		"HOME=" + workDir,
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return string(out), fmt.Errorf("python exited with error: %w\n%s", err, string(out))
@@ -308,20 +317,33 @@ func (h *Harness) ResolveSandboxedPath(botID, relPath string) (string, error) {
 }
 
 func resolveUnderRoot(root, relPath string) (string, error) {
-	if err := os.MkdirAll(root, 0o755); err != nil {
+	if err := os.MkdirAll(root, 0o700); err != nil {
 		return "", err
 	}
-	absRoot, err := filepath.Abs(root)
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", err
+	}
+	absRoot, err := filepath.Abs(realRoot)
 	if err != nil {
 		return "", err
 	}
 	target := filepath.Join(absRoot, filepath.Clean("/"+relPath))
+	// Resolve parent symlinks (handles newly-created files whose parent is a symlink)
+	parentDir := filepath.Dir(target)
+	if resolvedParent, err := filepath.EvalSymlinks(parentDir); err == nil {
+		target = filepath.Join(resolvedParent, filepath.Base(target))
+	}
+	// Resolve target symlink if it already exists
+	if resolvedTarget, err := filepath.EvalSymlinks(target); err == nil {
+		target = resolvedTarget
+	}
 	absTarget, err := filepath.Abs(target)
 	if err != nil {
 		return "", err
 	}
 	rel, err := filepath.Rel(absRoot, absTarget)
-	if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", fmt.Errorf("path %q escapes workspace sandbox", relPath)
 	}
 	return absTarget, nil
@@ -552,7 +574,7 @@ func (h *Harness) ConsolidateMemory(ctx context.Context, botID string, maxActive
 }
 
 // ForkSession creates a new session branched from parentSessionID up to upToMessageID (inclusive).
-func (h *Harness) ForkSession(ctx context.Context, parentSessionID, upToMessageID, newTitle string) (store.Session, error) {
+func (h *Harness) ForkSession(ctx context.Context, parentSessionID, upToMessageID, newTitle, ownerUserID string) (store.Session, error) {
 	parent, err := h.store.GetSession(ctx, parentSessionID)
 	if err != nil {
 		return store.Session{}, err
@@ -565,10 +587,15 @@ func (h *Harness) ForkSession(ctx context.Context, parentSessionID, upToMessageI
 	if newTitle == "" {
 		newTitle = parent.Title + " (Fork)"
 	}
+	if ownerUserID == "" {
+		ownerUserID = parent.UserID
+	}
 	forked, err := h.store.CreateSession(ctx, store.Session{
 		Kind:            parent.Kind,
 		BotID:           parent.BotID,
 		TeamID:          parent.TeamID,
+		UserID:          ownerUserID,
+		WorkspaceDir:    parent.WorkspaceDir,
 		Title:           newTitle,
 		ParentSessionID: parent.ID,
 	})

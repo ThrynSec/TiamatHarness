@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"time"
 
@@ -558,18 +560,24 @@ func (s *Store) DeleteUser(ctx context.Context, id string) error {
 	return nil
 }
 
+func hashSessionToken(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
 func (s *Store) CreateAuthSession(ctx context.Context, token, userID string, ttl time.Duration) error {
 	exp := time.Now().UTC().Add(ttl)
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO auth_sessions (token, user_id, expires_at) VALUES (?, ?, ?)
-	`, token, userID, exp)
+	`, hashSessionToken(token), userID, exp)
 	return err
 }
 
 func (s *Store) GetAuthSession(ctx context.Context, token string) (AuthSession, error) {
+	hashed := hashSessionToken(token)
 	row := s.db.QueryRowContext(ctx, `
 		SELECT token, user_id, expires_at FROM auth_sessions WHERE token = ?
-	`, token)
+	`, hashed)
 	var a AuthSession
 	if err := row.Scan(&a.Token, &a.UserID, &a.ExpiresAt); err != nil {
 		return AuthSession{}, err
@@ -582,7 +590,7 @@ func (s *Store) GetAuthSession(ctx context.Context, token string) (AuthSession, 
 }
 
 func (s *Store) DeleteAuthSession(ctx context.Context, token string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM auth_sessions WHERE token = ?`, token)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM auth_sessions WHERE token = ?`, hashSessionToken(token))
 	return err
 }
 
