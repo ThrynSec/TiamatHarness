@@ -283,8 +283,9 @@ func corsMiddleware(next http.Handler) http.Handler {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status": "ok",
-		"time":   time.Now().UTC(),
+		"status":  "ok",
+		"version": "0.2.0",
+		"time":    time.Now().UTC(),
 	})
 }
 
