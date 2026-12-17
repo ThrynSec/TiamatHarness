@@ -4,6 +4,9 @@ package config
 type BotConfig struct {
 	ID           string           `yaml:"id" json:"id"`
 	Name         string           `yaml:"name" json:"name"`
+	OwnerID      string           `yaml:"owner_id,omitempty" json:"owner_id,omitempty"`
+	Visibility   string           `yaml:"visibility,omitempty" json:"visibility,omitempty"` // "private" | "public" | "shared"
+	SharedWith   []string         `yaml:"shared_with,omitempty" json:"shared_with,omitempty"`
 	Provider     string           `yaml:"provider,omitempty" json:"provider,omitempty"`
 	Model        string           `yaml:"model,omitempty" json:"model,omitempty"`
 	Avatar       AvatarConfig     `yaml:"avatar,omitempty" json:"avatar"`

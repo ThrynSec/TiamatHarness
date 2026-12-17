@@ -30,6 +30,7 @@ import type {
   Message,
   PendingApproval,
   SwarmUpdate,
+  TeamConfig,
   TeamHandoff,
 } from './types';
 import { ProceduralAvatar } from './components/ProceduralAvatar';
@@ -43,6 +44,7 @@ import {
 import { BotStudioDrawer } from './components/BotStudioDrawer';
 import { SettingsModal } from './components/SettingsModal';
 import { DiscordConnectModal } from './components/DiscordConnectModal';
+import { TeamEditorModal } from './components/TeamEditorModal';
 import {
   ELEMENTAL_FLOORS,
   ElementalFloorBackground,
@@ -79,6 +81,8 @@ export default function App() {
   const [activeSessionId, setActiveSessionId] = useState<string>('');
   const [studioBot, setStudioBot] = useState<BotSnapshot | null>(null);
   const [discordBot, setDiscordBot] = useState<BotSnapshot | null>(null);
+  const [teamModalOpen, setTeamModalOpen] = useState(false);
+  const [editingTeam, setEditingTeam] = useState<TeamConfig | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [creatingBot, setCreatingBot] = useState(false);
   const [newBotId, setNewBotId] = useState('');
@@ -203,6 +207,18 @@ export default function App() {
     () => bots.find((b) => b.id === (activeSessionQuery.data?.session.bot_id || selectedBotId)),
     [bots, activeSessionQuery.data?.session.bot_id, selectedBotId]
   );
+
+  const activeTeam = useMemo(() => {
+    const tid = activeSessionQuery.data?.session.team_id;
+    if (!tid) return undefined;
+    return teams.find((t) => t.id === tid);
+  }, [teams, activeSessionQuery.data?.session.team_id]);
+
+  const botById = useMemo(() => {
+    const map = new Map<string, BotSnapshot>();
+    for (const b of bots) map.set(b.id, b);
+    return map;
+  }, [bots]);
 
   // Strictly only models from configured providers with auto-detected models
   const modelOptions = useMemo(() => {
@@ -664,17 +680,9 @@ export default function App() {
                   <button
                     type="button"
                     disabled={bots.length < 2}
-                    onClick={async () => {
-                      if (bots.length < 2) return;
-                      const id = `team-${Date.now().toString(36)}`;
-                      await api.upsertTeam({
-                        id,
-                        name: `Team ${teams.length + 1}`,
-                        mode: 'leader',
-                        leader_bot_id: bots[0].id,
-                        member_bot_ids: bots.slice(0, 3).map((b) => b.id),
-                      });
-                      qc.invalidateQueries({ queryKey: ['teams'] });
+                    onClick={() => {
+                      setEditingTeam(null);
+                      setTeamModalOpen(true);
                     }}
                     className="mb-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-[var(--border)] py-2 text-xs font-medium text-[var(--ink-muted)] hover:border-[var(--ink)] hover:text-[var(--ink)] disabled:opacity-40 transition-colors cursor-pointer"
                   >
@@ -693,17 +701,73 @@ export default function App() {
                           kind: 'team',
                           team_id: t.id,
                           title: t.name,
+                          workspace_dir: pendingWorkspaceDir || undefined,
                         });
                         setActiveSessionId(sess.id);
                         qc.invalidateQueries({ queryKey: ['sessions'] });
                       }}
                       className="group flex items-center gap-2.5 rounded-xl px-2.5 py-2 cursor-pointer hover:bg-[var(--surface-subtle)]/70 transition-colors"
                     >
-                      <Users className="h-4 w-4 shrink-0 text-[var(--ink-muted)]" />
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm font-medium">{t.name}</div>
-                        <div className="truncate font-mono text-[10px] text-[var(--ink-muted)]">
-                          {t.mode} · {t.member_bot_ids.length} bots
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="truncate text-sm font-medium">{t.name}</span>
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                setEditingTeam(t);
+                                setTeamModalOpen(true);
+                              }}
+                              title="Edit team members & leader"
+                              className="opacity-0 group-hover:opacity-100 rounded-lg p-1 text-[var(--ink-muted)] hover:bg-[var(--surface)] hover:text-[var(--ink)] transition-opacity cursor-pointer"
+                            >
+                              <SlidersHorizontal className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async (ev) => {
+                                ev.stopPropagation();
+                                if (window.confirm(`Delete team "${t.name}"?`)) {
+                                  await api.deleteTeam(t.id);
+                                  qc.invalidateQueries({ queryKey: ['teams'] });
+                                }
+                              }}
+                              title="Delete team"
+                              className="opacity-0 group-hover:opacity-100 rounded-lg p-1 text-[var(--ink-muted)] hover:bg-[var(--surface)] hover:text-rose-500 transition-opacity cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center -space-x-1.5">
+                            {t.member_bot_ids.map((mid) => {
+                              const mb = botById.get(mid);
+                              const isLeader = t.mode === 'leader' && t.leader_bot_id === mid;
+                              return (
+                                <div
+                                  key={mid}
+                                  title={`${mb?.config.name || mid}${isLeader ? ' (Leader)' : ''}`}
+                                  className={`rounded-full bg-[var(--surface)] p-0.5 ${
+                                    isLeader ? 'ring-1 ring-amber-500/80 z-10' : ''
+                                  }`}
+                                >
+                                  <ProceduralAvatar
+                                    botId={mid}
+                                    palette={mb?.config.avatar?.palette}
+                                    head={mb?.config.avatar?.head}
+                                    eyes={mb?.config.avatar?.eyes}
+                                    state={avatarStates[mid] || 'idle'}
+                                    size={22}
+                                  />
+                                </div>
+                              );
+                            })}
+                          </div>
+                          <span className="truncate font-mono text-[10px] text-[var(--ink-muted)]">
+                            {t.mode}
+                          </span>
                         </div>
                       </div>
                     </div>
@@ -782,7 +846,32 @@ export default function App() {
                   <PanelLeftOpen className="h-4 w-4" />
                 </button>
               )}
-              {activeBot ? (
+              {activeTeam ? (
+                <div className="flex items-center -space-x-1.5">
+                  {activeTeam.member_bot_ids.map((mid) => {
+                    const mb = botById.get(mid);
+                    const isLeader = activeTeam.mode === 'leader' && activeTeam.leader_bot_id === mid;
+                    return (
+                      <div
+                        key={mid}
+                        title={`${mb?.config.name || mid}${isLeader ? ' (Leader)' : ''}`}
+                        className={`rounded-full bg-[var(--bg)] p-0.5 ${
+                          isLeader ? 'ring-1 ring-amber-500/80 z-10' : ''
+                        }`}
+                      >
+                        <ProceduralAvatar
+                          botId={mid}
+                          palette={mb?.config.avatar?.palette}
+                          head={mb?.config.avatar?.head}
+                          eyes={mb?.config.avatar?.eyes}
+                          state={avatarStates[mid] || 'idle'}
+                          size={30}
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : activeBot ? (
                 <ProceduralAvatar
                   botId={activeBot.id}
                   palette={activeBot.config.avatar?.palette}
@@ -796,16 +885,32 @@ export default function App() {
               )}
               <div>
                 <h1 className="font-serif text-xl leading-tight">
-                  {activeBot ? activeBot.config.name : 'Tiamat Harness'}
+                  {activeTeam ? activeTeam.name : activeBot ? activeBot.config.name : 'Tiamat Harness'}
                 </h1>
                 <p className="text-[11px] text-[var(--ink-muted)]">
-                  {activeAvatarState === 'idle' ? 'Ready' : activeAvatarState}
+                  {activeTeam
+                    ? `${activeTeam.mode} team · ${activeTeam.member_bot_ids.length} members`
+                    : activeAvatarState === 'idle'
+                    ? 'Ready'
+                    : activeAvatarState}
                 </p>
               </div>
             </div>
 
             <div className="flex items-center gap-2">
-              {activeBot && (
+              {activeTeam && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingTeam(activeTeam);
+                    setTeamModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer"
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" /> Edit Team
+                </button>
+              )}
+              {!activeTeam && activeBot && (
                 <>
                   <button
                     type="button"
@@ -886,17 +991,20 @@ export default function App() {
                     key={m.id}
                     className={m.role === 'user' ? 'flex justify-end' : 'flex items-start gap-3.5'}
                   >
-                    {m.role === 'assistant' && (
-                      <ProceduralAvatar
-                        botId={m.author_name || activeBot?.id || 'tiamat'}
-                        palette={activeBot?.config.avatar?.palette}
-                        head={activeBot?.config.avatar?.head}
-                        eyes={activeBot?.config.avatar?.eyes}
-                        state="idle"
-                        size={32}
-                        className="mt-0.5"
-                      />
-                    )}
+                    {m.role === 'assistant' && (() => {
+                      const speaker = (m.author_name ? botById.get(m.author_name) : undefined) ?? activeBot;
+                      return (
+                        <ProceduralAvatar
+                          botId={m.author_name || speaker?.id || 'tiamat'}
+                          palette={speaker?.config.avatar?.palette}
+                          head={speaker?.config.avatar?.head}
+                          eyes={speaker?.config.avatar?.eyes}
+                          state="idle"
+                          size={32}
+                          className="mt-0.5"
+                        />
+                      );
+                    })()}
                     <div
                       className={
                         m.role === 'user'
@@ -1135,6 +1243,20 @@ export default function App() {
         bot={discordBot}
         onClose={() => setDiscordBot(null)}
         onChanged={() => qc.invalidateQueries({ queryKey: ['bots'] })}
+      />
+
+      {/* Team Create / Edit / Delete Modal */}
+      <TeamEditorModal
+        open={teamModalOpen}
+        team={editingTeam}
+        bots={bots}
+        onClose={() => setTeamModalOpen(false)}
+        onSaved={() => qc.invalidateQueries({ queryKey: ['teams'] })}
+        onDeleted={() => {
+          if (activeTeam && editingTeam && activeTeam.id === editingTeam.id) {
+            setActiveSessionId('');
+          }
+        }}
       />
 
       {/* Settings & API Providers Modal */}
