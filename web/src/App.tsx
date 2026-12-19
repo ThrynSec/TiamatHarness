@@ -32,6 +32,7 @@ import type {
   Attachment,
   AvatarState,
   BotSnapshot,
+  EditedFileTab,
   ExecutionMode,
   LiveToolEvent,
   Message,
@@ -55,6 +56,7 @@ import { TeamEditorModal } from './components/TeamEditorModal';
 import { AuthGate } from './components/AuthGate';
 import { SwarmMonitorWindow } from './components/SwarmMonitorWindow';
 import { NewSessionModal } from './components/NewSessionModal';
+import { WorkspaceFilePane } from './components/WorkspaceFilePane';
 import {
   ELEMENTAL_FLOORS,
   ElementalFloorBackground,
@@ -152,6 +154,10 @@ export default function App() {
   const [swarmUpdates, setSwarmUpdates] = useState<SwarmUpdate[]>([]);
   const [teamHandoffs, setTeamHandoffs] = useState<TeamHandoff[]>([]);
   const [swarmWindowOpen, setSwarmWindowOpen] = useState(false);
+  const [editedFileTabs, setEditedFileTabs] = useState<EditedFileTab[]>([]);
+  const [activeFileTabPath, setActiveFileTabPath] = useState('');
+  const [filePaneOpen, setFilePaneOpen] = useState(false);
+  const filePaneDismissedRef = useRef(false);
   const [streamError, setStreamError] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
 
@@ -310,6 +316,10 @@ export default function App() {
     setPendingApprovals([]);
     setSwarmUpdates([]);
     setTeamHandoffs([]);
+    setEditedFileTabs([]);
+    setActiveFileTabPath('');
+    setFilePaneOpen(false);
+    filePaneDismissedRef.current = false;
     setStreamError('');
     setIsStreaming(false);
 
@@ -362,6 +372,25 @@ export default function App() {
             : seg
         )
       );
+    });
+
+    es.addEventListener('file_edited', (e) => {
+      const data = JSON.parse((e as MessageEvent).data) as { path: string; tool?: string };
+      if (!data.path) return;
+      const now = Date.now();
+      setEditedFileTabs((prev) => {
+        const idx = prev.findIndex((t) => t.path === data.path);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = { ...next[idx], tool: data.tool || next[idx].tool, updatedAt: now };
+          return next;
+        }
+        return [...prev, { path: data.path, tool: data.tool, updatedAt: now }];
+      });
+      setActiveFileTabPath(data.path);
+      if (!filePaneDismissedRef.current) {
+        setFilePaneOpen(true);
+      }
     });
 
     es.addEventListener('approval_required', (e) => {
@@ -417,6 +446,63 @@ export default function App() {
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [activeSessionQuery.data?.messages, liveSegments, pendingApprovals]);
+
+  // Populate right-edge Files pill from historical session traces (without auto-opening the pane)
+  useEffect(() => {
+    const traces = sessionTracesQuery.data?.traces;
+    if (!activeSessionId || !traces || traces.length === 0) return;
+    const discovered: EditedFileTab[] = [];
+    const seen = new Set<string>();
+    for (const tr of traces) {
+      if (tr.kind !== 'mcp_tool' || tr.status !== 'ok' || !tr.payload_json) continue;
+      try {
+        const p = JSON.parse(tr.payload_json) as { name?: string; args?: string };
+        const name = (p.name || '').toLowerCase();
+        const isEdit =
+          name === 'workspace_write' ||
+          name === 'write_file' ||
+          name === 'edit_file' ||
+          name === 'create_file' ||
+          name === 'save_file' ||
+          name === 'patch_file' ||
+          name === 'write_to_file' ||
+          name.endsWith('_write_file') ||
+          name.endsWith('_edit_file');
+        if (!isEdit || !p.args) continue;
+        const a = JSON.parse(p.args) as Record<string, unknown>;
+        const raw =
+          (typeof a.path === 'string' && a.path) ||
+          (typeof a.file_path === 'string' && a.file_path) ||
+          (typeof a.filepath === 'string' && a.filepath) ||
+          (typeof a.target_file === 'string' && a.target_file) ||
+          '';
+        const norm = raw.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+        if (!norm || norm.startsWith('..') || norm.startsWith('/') || /^[a-zA-Z]:/.test(norm)) continue;
+        if (!seen.has(norm)) {
+          seen.add(norm);
+          discovered.push({
+            path: norm,
+            tool: p.name,
+            updatedAt: new Date(tr.created_at).getTime() || Date.now(),
+          });
+        }
+      } catch {
+        // ignore malformed trace payloads
+      }
+    }
+    if (discovered.length === 0) return;
+    setEditedFileTabs((prev) => {
+      const existing = new Set(prev.map((t) => t.path));
+      const merged = [...prev];
+      for (const d of discovered) {
+        if (!existing.has(d.path)) {
+          merged.push(d);
+        }
+      }
+      return merged;
+    });
+    setActiveFileTabPath((prev) => prev || discovered[discovered.length - 1].path);
+  }, [activeSessionId, sessionTracesQuery.data?.traces]);
 
   const handleCreateBot = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1588,6 +1674,39 @@ export default function App() {
             </form>
           </div>
         </main>
+
+        {/* Right-side Resizable Workspace File Viewer */}
+        {activeSessionId && (
+          <WorkspaceFilePane
+            sessionId={activeSessionId}
+            open={filePaneOpen}
+            tabs={editedFileTabs}
+            activePath={activeFileTabPath}
+            onSelectTab={(path) => setActiveFileTabPath(path)}
+            onCloseTab={(path) => {
+              setEditedFileTabs((prev) => {
+                const idx = prev.findIndex((t) => t.path === path);
+                const next = prev.filter((t) => t.path !== path);
+                if (activeFileTabPath === path) {
+                  const fallback = next[Math.min(idx, next.length - 1)]?.path ?? '';
+                  setActiveFileTabPath(fallback);
+                }
+                if (next.length === 0) {
+                  setFilePaneOpen(false);
+                }
+                return next;
+              });
+            }}
+            onClosePane={() => {
+              filePaneDismissedRef.current = true;
+              setFilePaneOpen(false);
+            }}
+            onOpenPane={() => {
+              filePaneDismissedRef.current = false;
+              setFilePaneOpen(true);
+            }}
+          />
+        )}
       </div>
 
       {/* Floating Swarm Monitor Mini-Window */}

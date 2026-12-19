@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -235,6 +236,7 @@ func (s *Server) buildRouter() chi.Router {
 			r.Get("/sessions", s.handleListSessions)
 			r.Post("/sessions", s.handleCreateSession)
 			r.Get("/sessions/{id}", s.handleGetSession)
+			r.Get("/sessions/{id}/workspace-file", s.handleGetSessionWorkspaceFile)
 			r.Patch("/sessions/{id}/workspace", s.handleUpdateSessionWorkspace)
 			r.Delete("/sessions/{id}", s.handleDeleteSession)
 			r.Get("/sessions/{id}/traces", s.handleListTraces)
@@ -352,7 +354,7 @@ func (s *Server) sameOriginCORSMiddleware(next http.Handler) http.Handler {
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "ok",
-		"version": "0.3.4",
+		"version": "0.4.0",
 		"time":    time.Now().UTC(),
 	})
 }
@@ -1334,6 +1336,130 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+const maxWorkspacePreviewBytes = 2 << 20 // 2 MiB
+
+func (s *Server) handleGetSessionWorkspaceFile(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if u, ok := currentUser(r.Context()); !ok || !s.canAccessSession(u, sess) {
+		writeError(w, http.StatusForbidden, "access denied to private session")
+		return
+	}
+	if s.harness == nil {
+		writeError(w, http.StatusServiceUnavailable, "workspace harness unavailable")
+		return
+	}
+	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if rawPath == "" {
+		writeError(w, http.StatusBadRequest, "path query parameter is required")
+		return
+	}
+	relPath, err := s.harness.NormalizeSessionRelPath(r.Context(), sess.BotID, sess.ID, rawPath)
+	if err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	data, err := s.harness.ReadSessionFile(r.Context(), sess.BotID, sess.ID, relPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeError(w, http.StatusNotFound, "file not found")
+			return
+		}
+		if strings.Contains(err.Error(), "escapes workspace sandbox") {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ext := strings.ToLower(filepath.Ext(relPath))
+	if len(data) > maxWorkspacePreviewBytes {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"path":      relPath,
+			"content":   "",
+			"size":      len(data),
+			"ext":       ext,
+			"is_binary": false,
+			"truncated": true,
+		})
+		return
+	}
+
+	sample := data
+	if len(sample) > 8192 {
+		sample = sample[:8192]
+	}
+	isBinary := false
+	for _, b := range sample {
+		if b == 0 {
+			isBinary = true
+			break
+		}
+	}
+	if !isBinary && !utf8.Valid(data) {
+		isBinary = true
+	}
+	if isBinary {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"path":      relPath,
+			"content":   "",
+			"size":      len(data),
+			"ext":       ext,
+			"is_binary": true,
+			"truncated": false,
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path":      relPath,
+		"content":   string(data),
+		"size":      len(data),
+		"ext":       ext,
+		"is_binary": false,
+		"truncated": false,
+	})
+}
+
+func extractEditedFilePath(toolName, argsJSON string) (string, bool) {
+	lower := strings.ToLower(strings.TrimSpace(toolName))
+	isEditTool := lower == "workspace_write" ||
+		lower == "write_file" ||
+		lower == "edit_file" ||
+		lower == "create_file" ||
+		lower == "save_file" ||
+		lower == "patch_file" ||
+		lower == "write_to_file" ||
+		lower == "replace_file_content" ||
+		lower == "multi_replace_file_content" ||
+		strings.HasSuffix(lower, "_write_file") ||
+		strings.HasSuffix(lower, "_edit_file") ||
+		strings.HasSuffix(lower, ":write_file") ||
+		strings.HasSuffix(lower, ":edit_file")
+	if !isEditTool {
+		return "", false
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(argsJSON), &m); err != nil {
+		return "", false
+	}
+	for _, key := range []string{"path", "file_path", "filepath", "target_file", "TargetFile", "Path"} {
+		if v, ok := m[key].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v), true
+		}
+	}
+	return "", false
+}
+
 func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	sess, err := s.store.GetSession(r.Context(), id)
@@ -1858,6 +1984,21 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 					"status":  status,
 				},
 			})
+
+			if status == "ok" && s.harness != nil {
+				if rawPath, ok := extractEditedFilePath(tc.Name, tc.Arguments); ok {
+					if relPath, err := s.harness.NormalizeSessionRelPath(ctx, botID, sess.ID, rawPath); err == nil {
+						s.hub.Publish(sess.ID, Event{
+							Type: "file_edited",
+							Data: map[string]any{
+								"path":      relPath,
+								"tool":      tc.Name,
+								"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
+							},
+						})
+					}
+				}
+			}
 		}
 	}
 

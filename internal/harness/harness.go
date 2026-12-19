@@ -536,6 +536,44 @@ func (h *Harness) ReadSessionFile(ctx context.Context, botID, sessionID, relPath
 	return os.ReadFile(p)
 }
 
+// NormalizeSessionRelPath resolves rawPath (relative or absolute) strictly within the session's
+// workspace root and returns its clean forward-slash relative path.
+func (h *Harness) NormalizeSessionRelPath(ctx context.Context, botID, sessionID, rawPath string) (string, error) {
+	rawPath = strings.TrimSpace(rawPath)
+	if rawPath == "" {
+		return "", fmt.Errorf("path is required")
+	}
+	root := h.sessionWorkspaceRoot(ctx, botID, sessionID)
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return "", err
+	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", err
+	}
+	absRoot, err := filepath.Abs(realRoot)
+	if err != nil {
+		return "", err
+	}
+	relInput := rawPath
+	if filepath.IsAbs(rawPath) {
+		rel, err := filepath.Rel(absRoot, rawPath)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return "", fmt.Errorf("path %q escapes workspace sandbox", rawPath)
+		}
+		relInput = rel
+	}
+	resolved, err := resolveUnderRoot(root, relInput)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(absRoot, resolved)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path %q escapes workspace sandbox", rawPath)
+	}
+	return filepath.ToSlash(rel), nil
+}
+
 func (h *Harness) WriteSessionFile(ctx context.Context, botID, sessionID, relPath string, data []byte) error {
 	p, err := resolveUnderRoot(h.sessionWorkspaceRoot(ctx, botID, sessionID), relPath)
 	if err != nil {

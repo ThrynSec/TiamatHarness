@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,6 +17,7 @@ import (
 
 	"tiamat-harness/internal/bot"
 	"tiamat-harness/internal/config"
+	"tiamat-harness/internal/harness"
 	"tiamat-harness/internal/provider"
 	"tiamat-harness/internal/store"
 )
@@ -321,5 +324,100 @@ func TestAuthDesktopSuperadminWebLoginAndBotVisibility(t *testing.T) {
 	}
 	if optResp.Header.Get("X-Frame-Options") != "DENY" || optResp.Header.Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("missing security headers: %+v", optResp.Header)
+	}
+}
+
+func TestSessionWorkspaceFileEndpoint(t *testing.T) {
+	homeDir := t.TempDir()
+	wsDir := filepath.Join(homeDir, "project")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "notes.md"), []byte("# Hello\n\nWorld"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "bin.dat"), []byte{0x00, 0x01, 0x02, 0xff}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, "outside.txt"), []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{HomeDir: homeDir}
+	st, err := store.Open(filepath.Join(homeDir, "tiamat.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	reg, _ := provider.NewRegistry(cfg)
+	srv := New(cfg, st, reg)
+	srv.SetHarness(harness.New(st, nil, reg, filepath.Join(homeDir, "workspaces")))
+	ts := httptest.NewServer(srv.Router())
+	defer ts.Close()
+
+	sess, err := st.CreateSession(context.Background(), store.Session{
+		Kind:         "bot_chat",
+		BotID:        "bot-1",
+		Title:        "Preview Test",
+		WorkspaceDir: wsDir,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	// 1. Valid workspace markdown file
+	resp, err := http.Get(ts.URL + "/api/sessions/" + sess.ID + "/workspace-file?path=" + url.QueryEscape("notes.md"))
+	if err != nil {
+		t.Fatalf("GET notes.md: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for notes.md, got %d", resp.StatusCode)
+	}
+	var mdRes struct {
+		Path     string `json:"path"`
+		Content  string `json:"content"`
+		Ext      string `json:"ext"`
+		IsBinary bool   `json:"is_binary"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&mdRes)
+	if mdRes.Path != "notes.md" || mdRes.Content != "# Hello\n\nWorld" || mdRes.Ext != ".md" || mdRes.IsBinary {
+		t.Fatalf("unexpected notes.md response: %+v", mdRes)
+	}
+
+	// 2. Binary file detection
+	binResp, err := http.Get(ts.URL + "/api/sessions/" + sess.ID + "/workspace-file?path=" + url.QueryEscape("bin.dat"))
+	if err != nil {
+		t.Fatalf("GET bin.dat: %v", err)
+	}
+	defer binResp.Body.Close()
+	if binResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for bin.dat, got %d", binResp.StatusCode)
+	}
+	var binRes struct {
+		IsBinary bool   `json:"is_binary"`
+		Content  string `json:"content"`
+	}
+	_ = json.NewDecoder(binResp.Body).Decode(&binRes)
+	if !binRes.IsBinary || binRes.Content != "" {
+		t.Fatalf("expected binary detection for bin.dat, got %+v", binRes)
+	}
+
+	// 3. Path traversal escape must be blocked (403)
+	escResp, err := http.Get(ts.URL + "/api/sessions/" + sess.ID + "/workspace-file?path=" + url.QueryEscape("../outside.txt"))
+	if err != nil {
+		t.Fatalf("GET ../outside.txt: %v", err)
+	}
+	escResp.Body.Close()
+	if escResp.StatusCode != http.StatusForbidden && escResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 403/404 for traversal escape, got %d", escResp.StatusCode)
+	}
+
+	// 4. extractEditedFilePath helper check
+	if p, ok := extractEditedFilePath("workspace_write", `{"path":"src/app.html","content":"<h1>Hi</h1>"}`); !ok || p != "src/app.html" {
+		t.Fatalf("extractEditedFilePath failed: ok=%v p=%q", ok, p)
+	}
+	if _, ok := extractEditedFilePath("workspace_read", `{"path":"src/app.html"}`); ok {
+		t.Fatalf("workspace_read should not trigger file_edited")
 	}
 }

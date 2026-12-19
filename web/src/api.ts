@@ -1,4 +1,4 @@
-import type { AppDefaults, Attachment, AuthMeResponse, BotDiscordStatus, BotSnapshot, ExecutionMode, Message, ProviderConfig, Session, TeamConfig, User } from './types';
+import type { AppDefaults, Attachment, AuthMeResponse, BotDiscordStatus, BotSnapshot, ExecutionMode, Message, ProviderConfig, Session, TeamConfig, User, WorkspaceFileResponse } from './types';
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -95,6 +95,10 @@ export const api = {
     req<Session>('/api/sessions', { method: 'POST', body: JSON.stringify(body) }),
   getSession: (id: string) =>
     req<{ session: Session; messages: Message[] }>(`/api/sessions/${encodeURIComponent(id)}`),
+  getSessionWorkspaceFile: (id: string, filePath: string) =>
+    req<WorkspaceFileResponse>(
+      `/api/sessions/${encodeURIComponent(id)}/workspace-file?path=${encodeURIComponent(filePath)}`
+    ),
   listSessionTraces: (id: string) =>
     req<{
       traces: {

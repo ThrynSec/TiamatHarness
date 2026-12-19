@@ -77,6 +77,21 @@ export interface Session {
   updated_at: string;
 }
 
+export interface WorkspaceFileResponse {
+  path: string;
+  content: string;
+  size: number;
+  ext: string;
+  is_binary: boolean;
+  truncated: boolean;
+}
+
+export interface EditedFileTab {
+  path: string;
+  tool?: string;
+  updatedAt: number;
+}
+
 export interface Attachment {
   id: string;
   name: string;
