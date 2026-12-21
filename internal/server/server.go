@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
 	"sync"
@@ -41,7 +42,15 @@ type Server struct {
 	desktopToken     string
 	desktopTokenUsed bool
 	loginLimiter     *loginRateLimiter
+	activeTurnsMu    sync.Mutex
+	activeTurns      map[string]activeTurnEntry
+	turnSeq          uint64
 	router           chi.Router
+}
+
+type activeTurnEntry struct {
+	seq    uint64
+	cancel context.CancelFunc
 }
 
 func New(cfg *config.Config, st *store.Store, prov *provider.Registry) *Server {
@@ -51,9 +60,49 @@ func New(cfg *config.Config, st *store.Store, prov *provider.Registry) *Server {
 		providers:    prov,
 		hub:          NewHub(),
 		loginLimiter: newLoginRateLimiter(),
+		activeTurns:  make(map[string]activeTurnEntry),
 	}
 	s.router = s.buildRouter()
 	return s
+}
+
+// startSessionTurn registers a cancellable context for sessionID, cancelling any previous
+// in-flight turn on that session first.
+func (s *Server) startSessionTurn(parent context.Context, sessionID string) (context.Context, func()) {
+	turnCtx, cancel := context.WithCancel(parent)
+	s.activeTurnsMu.Lock()
+	if prev, ok := s.activeTurns[sessionID]; ok {
+		prev.cancel()
+	}
+	s.turnSeq++
+	seq := s.turnSeq
+	s.activeTurns[sessionID] = activeTurnEntry{seq: seq, cancel: cancel}
+	s.activeTurnsMu.Unlock()
+
+	cleanup := func() {
+		cancel()
+		s.activeTurnsMu.Lock()
+		if cur, ok := s.activeTurns[sessionID]; ok && cur.seq == seq {
+			delete(s.activeTurns, sessionID)
+		}
+		s.activeTurnsMu.Unlock()
+	}
+	return turnCtx, cleanup
+}
+
+// cancelSessionTurn stops any currently running turn for sessionID.
+func (s *Server) cancelSessionTurn(sessionID string) bool {
+	s.activeTurnsMu.Lock()
+	entry, ok := s.activeTurns[sessionID]
+	if ok {
+		delete(s.activeTurns, sessionID)
+	}
+	s.activeTurnsMu.Unlock()
+	if ok {
+		entry.cancel()
+		return true
+	}
+	return false
 }
 
 func (s *Server) SetBots(bm *bot.Manager) {
@@ -103,8 +152,32 @@ func (s *Server) SetMCP(mm *mcp.Manager) {
 				}
 				return nil
 			})
+			mm.SetBotBuiltinAllowlistFunc(func(botID string) ([]string, bool) {
+				if rt, ok := s.bots.Get(botID); ok {
+					if bl := rt.Snapshot().Config.BuiltinAllowlist; bl != nil {
+						return *bl, true
+					}
+				}
+				return nil, false
+			})
 		}
+		s.wireChannelAuthorizer()
 	}
+}
+
+func (s *Server) wireChannelAuthorizer() {
+	if s.mcp == nil {
+		return
+	}
+	s.mcp.SetChannelAuthorizer(func(botID, channel, actorID, toolName string) bool {
+		if channel == "discord" {
+			if s.discord == nil {
+				return false
+			}
+			return s.discord.CanUseTool(botID, actorID, toolName)
+		}
+		return false
+	})
 }
 
 func (s *Server) SetTeams(te *team.Engine) {
@@ -117,6 +190,7 @@ func (s *Server) SetHarness(h *harness.Harness) {
 
 func (s *Server) SetDiscord(dm *discord.Manager) {
 	s.discord = dm
+	s.wireChannelAuthorizer()
 }
 
 func (s *Server) SetFrontend(dist fs.FS) {
@@ -192,7 +266,9 @@ func (s *Server) buildRouter() chi.Router {
 				r.Put("/config/defaults", s.handleUpdateDefaults)
 				r.Put("/providers/{name}", s.handleUpdateProvider)
 				r.Post("/providers/{name}/detect", s.handleDetectProviderModels)
-				r.Get("/mcp/servers", s.handleListMCPServers)
+				r.Post("/mcp/servers", s.handleUpsertMCPServer)
+				r.Post("/mcp/servers/{name}/reconnect", s.handleReconnectMCPServer)
+				r.Delete("/mcp/servers/{name}", s.handleDeleteMCPServer)
 				r.Get("/ledger", s.handleCostLedger)
 				r.Post("/dialog/pick-folder", s.handlePickFolder)
 			})
@@ -204,12 +280,14 @@ func (s *Server) buildRouter() chi.Router {
 			r.Post("/bots/{id}/meta-session", s.handleOpenBotMetaSession)
 			r.Put("/bots/{id}/files/{filename}", s.handleUpdateBotFile)
 			r.Put("/bots/{id}/swarm-models", s.handleUpdateBotSwarmModels)
+			r.Put("/bots/{id}/mcp-allowlist", s.handleUpdateBotMCPAllowlist)
 			r.Delete("/bots/{id}", s.handleDeleteBot)
 			r.Get("/bots/{id}/discord", s.handleGetBotDiscord)
 			r.Put("/bots/{id}/discord", s.handleUpdateBotDiscord)
 			r.Post("/bots/{id}/discord/mute", s.handleMuteBotDiscord)
 
 			// MCP & HITL Approvals
+			r.Get("/mcp/servers", s.handleListMCPServers)
 			r.Get("/mcp/tools", s.handleListMCPTools)
 			r.Post("/approvals/{id}", s.handleResolveApproval)
 
@@ -235,6 +313,8 @@ func (s *Server) buildRouter() chi.Router {
 			r.Post("/sessions/{id}/attachments", s.handleUploadAttachment)
 			r.Get("/sessions/{id}/attachments/{attID}", s.handleGetAttachment)
 			r.Post("/sessions/{id}/messages", s.handlePostMessage)
+			r.Post("/sessions/{id}/cancel", s.handleCancelSessionTurn)
+			r.Post("/sessions/{id}/regenerate", s.handleRegenerateMessage)
 			r.Get("/sessions/{id}/stream", s.handleSessionStream)
 
 			// Remote Tiamat Servers & Unified Proxy
@@ -322,15 +402,20 @@ func maxBodyMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// sameOriginCORSMiddleware strictly allows credentialed CORS only for the exact serving origin (F-06).
+// Arbitrary localhost ports and string-prefix matches are rejected.
 func (s *Server) sameOriginCORSMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origin := r.Header.Get("Origin")
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
 		if origin != "" {
-			// Allow only same-origin localhost / configured host
-			if strings.HasPrefix(origin, "http://127.0.0.1:") ||
-				strings.HasPrefix(origin, "http://localhost:") ||
-				origin == "http://"+r.Host ||
-				origin == "https://"+r.Host {
+			if u, err := url.Parse(origin); err == nil &&
+				(u.Scheme == "http" || u.Scheme == "https") &&
+				u.User == nil &&
+				(u.Path == "" || u.Path == "/") &&
+				u.RawQuery == "" &&
+				u.Fragment == "" &&
+				u.Host != "" &&
+				strings.EqualFold(u.Host, r.Host) {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Vary", "Origin")
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
@@ -349,7 +434,7 @@ func (s *Server) sameOriginCORSMiddleware(next http.Handler) http.Handler {
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "ok",
-		"version": "0.5.1",
+		"version": "0.7.0",
 		"time":    time.Now().UTC(),
 	})
 }

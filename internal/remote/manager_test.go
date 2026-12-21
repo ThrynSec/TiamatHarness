@@ -67,17 +67,24 @@ func TestRemoteManagerConnectProxyAndExpiry(t *testing.T) {
 
 	ctx := context.Background()
 	// 1. Bad password fails cleanly
-	if _, err := mgr.Connect(ctx, "Home", remoteSrv.URL, "alice", "wrong"); err == nil {
+	if _, err := mgr.Connect(ctx, "user-a", "Home", remoteSrv.URL, "alice", "wrong"); err == nil {
 		t.Fatal("expected bad password to fail")
 	}
 
-	// 2. Valid login succeeds and persists
-	pub, err := mgr.Connect(ctx, "Home Server", remoteSrv.URL, "alice", "s3cret-pass!")
+	// 2. Valid login succeeds and persists scoped to owner user-a
+	pub, err := mgr.Connect(ctx, "user-a", "Home Server", remoteSrv.URL, "alice", "s3cret-pass!")
 	if err != nil {
 		t.Fatalf("Connect failed: %v", err)
 	}
-	if pub.Status != "connected" || pub.Name != "Home Server" || pub.Username != "alice" {
+	if pub.Status != "connected" || pub.Name != "Home Server" || pub.Username != "alice" || pub.OwnerID != "user-a" {
 		t.Fatalf("unexpected public server: %+v", pub)
+	}
+	// F-03: Another local user must not see or access user-a's remote connection
+	if len(mgr.ListForOwner("user-b")) != 0 || mgr.CanAccess(pub.ID, "user-b") {
+		t.Fatalf("F-03 breach: user-b should not see or access user-a's remote")
+	}
+	if len(mgr.ListForOwner("user-a")) != 1 || !mgr.CanAccess(pub.ID, "user-a") {
+		t.Fatalf("expected user-a to own remote")
 	}
 
 	// 3. Reloading from disk preserves connection

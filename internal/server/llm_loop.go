@@ -15,8 +15,14 @@ import (
 )
 
 func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMessageRequest) {
+	ctx, finishTurn := s.startSessionTurn(ctx, sess.ID)
+	defer finishTurn()
+
 	if req.ExecutionMode != "" {
 		ctx = mcp.WithExecutionMode(ctx, req.ExecutionMode)
+	}
+	if sess.Kind == "discord" {
+		ctx = mcp.WithChannelActor(ctx, "discord", req.AuthorName)
 	}
 	if (sess.Kind == "team" || sess.Kind == "meta_team") && sess.TeamID != "" && s.teams != nil {
 		prompt := req.Content
@@ -26,6 +32,11 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 			}
 		}
 		if _, err := s.teams.RunTurn(ctx, sess, prompt); err != nil {
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				s.hub.Publish(sess.ID, Event{Type: "avatar_state", Data: map[string]any{"bot_id": sess.BotID, "state": "idle"}})
+				s.hub.Publish(sess.ID, Event{Type: "turn_cancelled", Data: map[string]any{"stopped": true}})
+				return
+			}
 			s.hub.Publish(sess.ID, Event{Type: "error", Data: map[string]any{"error": err.Error()}})
 		}
 		return
@@ -36,6 +47,22 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 		s.hub.Publish(sess.ID, Event{
 			Type: "avatar_state",
 			Data: map[string]any{"bot_id": botID, "state": state},
+		})
+	}
+	emitCancelled := func(partialContent, partialReasoning string) {
+		if strings.TrimSpace(partialContent) != "" || strings.TrimSpace(partialReasoning) != "" {
+			_, _ = s.store.AppendMessage(context.Background(), store.Message{
+				SessionID:  sess.ID,
+				Role:       "assistant",
+				AuthorName: botID,
+				Content:    partialContent,
+				Reasoning:  partialReasoning,
+			})
+		}
+		emitAvatar("idle")
+		s.hub.Publish(sess.ID, Event{
+			Type: "turn_cancelled",
+			Data: map[string]any{"stopped": true},
 		})
 	}
 
@@ -159,6 +186,10 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 		emitAvatar("thinking")
 		start := time.Now()
 
+		if ctx.Err() != nil {
+			emitCancelled("", "")
+			return
+		}
 		stream, err := client.StreamChat(ctx, provider.ChatRequest{
 			Model:           modelID,
 			System:          systemPrompt,
@@ -167,6 +198,10 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 			ReasoningEffort: req.ReasoningEffort,
 		})
 		if err != nil {
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				emitCancelled("", "")
+				return
+			}
 			emitAvatar("error")
 			_, _ = s.store.InsertTrace(ctx, store.Trace{
 				SessionID:   sess.ID,
@@ -188,7 +223,15 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 		answering := false
 
 		for chunk := range stream {
+			if ctx.Err() != nil {
+				emitCancelled(contentBuf.String(), reasoningBuf.String())
+				return
+			}
 			if chunk.Err != nil {
+				if errors.Is(chunk.Err, context.Canceled) || ctx.Err() != nil {
+					emitCancelled(contentBuf.String(), reasoningBuf.String())
+					return
+				}
 				emitAvatar("error")
 				_, _ = s.store.InsertTrace(ctx, store.Trace{
 					SessionID:   sess.ID,
@@ -226,6 +269,11 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 			if chunk.Usage != nil {
 				usage = chunk.Usage
 			}
+		}
+
+		if ctx.Err() != nil {
+			emitCancelled(contentBuf.String(), reasoningBuf.String())
+			return
 		}
 
 		var tcJSON string
@@ -277,6 +325,10 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 		// Execute requested tool calls and continue the loop.
 		emitAvatar("thinking")
 		for _, tc := range toolCalls {
+			if ctx.Err() != nil {
+				emitCancelled("", "")
+				return
+			}
 			s.hub.Publish(sess.ID, Event{
 				Type: "tool_start",
 				Data: map[string]any{
@@ -288,6 +340,20 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 
 			tStart := time.Now()
 			result, toolErr := s.mcp.Execute(ctx, botID, sess.ID, tc.Name, json.RawMessage(tc.Arguments))
+			if ctx.Err() != nil || errors.Is(toolErr, context.Canceled) {
+				s.hub.Publish(sess.ID, Event{
+					Type: "tool_end",
+					Data: map[string]any{
+						"call_id": tc.ID,
+						"name":    tc.Name,
+						"args":    tc.Arguments,
+						"result":  "Stopped by user.",
+						"status":  "denied",
+					},
+				})
+				emitCancelled("", "")
+				return
+			}
 			status := "ok"
 			if errors.Is(toolErr, mcp.ErrApprovalDenied) {
 				status = "denied"

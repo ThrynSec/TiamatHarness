@@ -936,13 +936,22 @@ func (h *Harness) ForkSession(ctx context.Context, parentSessionID, upToMessageI
 	}
 
 	if newTitle == "" {
-		newTitle = parent.Title + " (Fork)"
+		baseTitle := strings.TrimSuffix(parent.Title, " — Meta Session")
+		newTitle = baseTitle + " (Branch)"
 	}
 	if ownerUserID == "" {
 		ownerUserID = parent.UserID
 	}
+	// Branched sessions are always regular sessions, never Meta Sessions.
+	forkKind := parent.Kind
+	switch forkKind {
+	case "meta_bot":
+		forkKind = "bot_chat"
+	case "meta_team":
+		forkKind = "team"
+	}
 	forked, err := h.store.CreateSession(ctx, store.Session{
-		Kind:            parent.Kind,
+		Kind:            forkKind,
 		BotID:           parent.BotID,
 		TeamID:          parent.TeamID,
 		UserID:          ownerUserID,
@@ -956,13 +965,14 @@ func (h *Harness) ForkSession(ctx context.Context, parentSessionID, upToMessageI
 
 	for _, m := range msgs {
 		_, err := h.store.AppendMessage(ctx, store.Message{
-			SessionID:     forked.ID,
-			Role:          m.Role,
-			AuthorName:    m.AuthorName,
-			Content:       m.Content,
-			Reasoning:     m.Reasoning,
-			ToolCallsJSON: m.ToolCallsJSON,
-			ToolCallID:    m.ToolCallID,
+			SessionID:       forked.ID,
+			Role:            m.Role,
+			AuthorName:      m.AuthorName,
+			Content:         m.Content,
+			Reasoning:       m.Reasoning,
+			ToolCallsJSON:   m.ToolCallsJSON,
+			ToolCallID:      m.ToolCallID,
+			AttachmentsJSON: m.AttachmentsJSON,
 		})
 		if err != nil {
 			return forked, err

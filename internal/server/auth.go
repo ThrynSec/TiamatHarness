@@ -358,9 +358,10 @@ func (s *Server) canAccessBot(u store.User, snap bot.BotSnapshot) bool {
 	return false
 }
 
-// canManageBot grants write/edit/delete/Discord management rights (strictly owner or opt-in admin).
+// canManageBot grants write/edit/delete/Discord management rights strictly to the bot owner
+// or desktop superadmin (F-07: opt-in "Admin see all" is strictly read-only).
 func (s *Server) canManageBot(u store.User, snap bot.BotSnapshot) bool {
-	if s.adminCanSeeAll(u) {
+	if u.Role == superadminUser.Role {
 		return true
 	}
 	owner := snap.Config.OwnerID
@@ -395,9 +396,9 @@ func (s *Server) canAccessTeam(u store.User, t team.TeamConfig) bool {
 	return false
 }
 
-// canManageTeam grants edit/delete rights on a team (strictly owner or opt-in admin).
+// canManageTeam grants edit/delete rights on a team strictly to the owner or desktop superadmin (F-07).
 func (s *Server) canManageTeam(u store.User, t team.TeamConfig) bool {
-	if s.adminCanSeeAll(u) {
+	if u.Role == superadminUser.Role {
 		return true
 	}
 	owner := t.OwnerID
@@ -407,9 +408,21 @@ func (s *Server) canManageTeam(u store.User, t team.TeamConfig) bool {
 	return owner == u.ID
 }
 
-// canAccessSession grants access strictly to the session owner (or opt-in admin).
+// canAccessSession grants read access to the session owner (or opt-in read-only admin).
 func (s *Server) canAccessSession(u store.User, sess store.Session) bool {
 	if s.adminCanSeeAll(u) {
+		return true
+	}
+	owner := sess.UserID
+	if owner == "" {
+		owner = superadminUser.ID
+	}
+	return owner == u.ID
+}
+
+// canManageSession grants write/mutate/delete rights strictly to the session owner or desktop superadmin (F-07).
+func (s *Server) canManageSession(u store.User, sess store.Session) bool {
+	if u.Role == superadminUser.Role {
 		return true
 	}
 	owner := sess.UserID

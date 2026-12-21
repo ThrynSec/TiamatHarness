@@ -3,18 +3,22 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
+  AlertTriangle,
   ArrowUp,
   FileText,
   FolderOpen,
   GitBranch,
+  GitFork,
   Globe,
   MessageCircle,
   PanelLeftOpen,
   Paperclip,
   Plus,
+  RotateCcw,
   Settings,
   SlidersHorizontal,
   Sparkles,
+  Square,
   Wrench,
   X,
 } from 'lucide-react';
@@ -86,6 +90,8 @@ export default function App() {
   const [newSessionModalOpen, setNewSessionModalOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [creatingBot, setCreatingBot] = useState(false);
+  const [metaBranchConfirm, setMetaBranchConfirm] = useState<{ messageId: string } | null>(null);
+  const [branching, setBranching] = useState(false);
 
   // Konami Code Elemental Dragon-Lair Floor Easter Egg
   const [activeFloor, setActiveFloor] = useState<ElementalFloor | null>(null);
@@ -363,6 +369,7 @@ export default function App() {
     streamError,
     setStreamError,
     isStreaming,
+    setIsStreaming,
   } = useSessionStream(
     activeSessionId,
     activeRemoteId,
@@ -519,19 +526,25 @@ export default function App() {
     setInput('');
     setStreamError('');
     setLiveSegments([]);
-    await api.sendMessage(
-      sid,
-      {
-        content: text,
-        provider: selectedProvider,
-        model: selectedModel,
-        reasoning_effort: effortLevel || undefined,
-        execution_mode: activeDefaults.execution_mode || 'external_only',
-        attachments: uploaded.length > 0 ? uploaded : undefined,
-      },
-      activeRemoteId || undefined
-    );
-    await qc.invalidateQueries({ queryKey: ['session', activeRemoteId, sid] });
+    setIsStreaming(true);
+    try {
+      await api.sendMessage(
+        sid,
+        {
+          content: text,
+          provider: selectedProvider,
+          model: selectedModel,
+          reasoning_effort: effortLevel || undefined,
+          execution_mode: activeDefaults.execution_mode || 'external_only',
+          attachments: uploaded.length > 0 ? uploaded : undefined,
+        },
+        activeRemoteId || undefined
+      );
+      await qc.invalidateQueries({ queryKey: ['session', activeRemoteId, sid] });
+    } catch (err) {
+      setIsStreaming(false);
+      setStreamError(err instanceof Error ? err.message : 'Failed to send message');
+    }
   };
 
   const handleApproval = async (approvalId: string, approved: boolean) => {
@@ -539,7 +552,82 @@ export default function App() {
     setPendingApprovals((prev) => prev.filter((a) => a.approval_id !== approvalId));
   };
 
+  const handleStopTurn = async () => {
+    if (!activeSessionId) return;
+    try {
+      await api.cancelSessionTurn(activeSessionId, activeRemoteId || undefined);
+    } catch {
+      // ignore if already finished
+    } finally {
+      setIsStreaming(false);
+    }
+  };
+
+  const handleRegenerate = async () => {
+    if (!activeSessionId || isStreaming) return;
+    if (!selectedProvider || !selectedModel) {
+      setSettingsOpen(true);
+      return;
+    }
+    setStreamError('');
+    setLiveSegments([]);
+    setIsStreaming(true);
+    try {
+      await api.regenerateSessionTurn(
+        activeSessionId,
+        {
+          provider: selectedProvider,
+          model: selectedModel,
+          reasoning_effort: effortLevel || undefined,
+          execution_mode: activeDefaults.execution_mode || 'external_only',
+        },
+        activeRemoteId || undefined
+      );
+      await qc.invalidateQueries({ queryKey: ['session', activeRemoteId, activeSessionId] });
+    } catch (err) {
+      setIsStreaming(false);
+      setStreamError(err instanceof Error ? err.message : 'Failed to regenerate answer');
+    }
+  };
+
+  const performBranchSession = async (upToMessageId: string) => {
+    if (!activeSessionId || branching) return;
+    setBranching(true);
+    try {
+      const forked = await api.forkSession(
+        activeSessionId,
+        { up_to_message_id: upToMessageId },
+        activeRemoteId || undefined
+      );
+      setMetaBranchConfirm(null);
+      setActiveSessionId(forked.id);
+      await qc.invalidateQueries({ queryKey: [activeRemoteId ? 'remote-sessions' : 'sessions'] });
+    } catch (err) {
+      setStreamError(err instanceof Error ? err.message : 'Failed to branch session');
+    } finally {
+      setBranching(false);
+    }
+  };
+
+  const handleRequestBranch = (upToMessageId: string) => {
+    const kind = activeSessionQuery.data?.session.kind;
+    if (kind === 'meta_bot' || kind === 'meta_team') {
+      setMetaBranchConfirm({ messageId: upToMessageId });
+      return;
+    }
+    void performBranchSession(upToMessageId);
+  };
+
   const messages: Message[] = activeSessionQuery.data?.messages ?? [];
+  const lastAssistantMessageId = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === 'assistant') {
+        return messages[i].id;
+      }
+    }
+    return '';
+  }, [messages]);
+  const showStopButton = isStreaming && !input.trim() && pendingFiles.length === 0 && Boolean(activeSessionId);
   const activeAvatarState = avatarStates[activeBot?.id || '__default__'] || 'idle';
 
   // Map persisted tool outputs by tool_call_id so assistant tool calls render inline chronologically
@@ -962,6 +1050,32 @@ export default function App() {
                             ))}
                           </div>
                         )}
+                        {m.role === 'assistant' &&
+                          m.id === lastAssistantMessageId &&
+                          !isStreaming &&
+                          liveSegments.length === 0 && (
+                            <div className="flex items-center gap-1 pt-1">
+                              <button
+                                type="button"
+                                onClick={handleRegenerate}
+                                title="Regenerate answer"
+                                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] transition-colors cursor-pointer"
+                                aria-label="Regenerate answer"
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={branching}
+                                onClick={() => handleRequestBranch(m.id)}
+                                title="Branch into a new session"
+                                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] disabled:opacity-40 transition-colors cursor-pointer"
+                                aria-label="Branch session"
+                              >
+                                <GitFork className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          )}
                       </div>
                     </div>
                   );
@@ -1220,14 +1334,26 @@ export default function App() {
                     {mcpToolsQuery.data?.tools.length ?? 0} tools
                   </span>
                 </div>
-                <button
-                  type="submit"
-                  disabled={(!input.trim() && pendingFiles.length === 0) || modelOptions.length === 0 || uploadingFiles}
-                  className="flex h-8 w-8 items-center justify-center rounded-full bg-[var(--ink)] text-[var(--bg)] hover:opacity-90 disabled:opacity-30 transition-opacity cursor-pointer"
-                  aria-label="Send message"
-                >
-                  <ArrowUp className="h-4 w-4" />
-                </button>
+                {showStopButton ? (
+                  <button
+                    type="button"
+                    onClick={handleStopTurn}
+                    title="Stop agent"
+                    className="flex h-8 w-8 items-center justify-center rounded-full bg-rose-600 text-white hover:bg-rose-700 transition-colors cursor-pointer"
+                    aria-label="Stop agent"
+                  >
+                    <Square className="h-3.5 w-3.5 fill-current" />
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={(!input.trim() && pendingFiles.length === 0) || modelOptions.length === 0 || uploadingFiles}
+                    className="flex h-8 w-8 items-center justify-center rounded-full bg-[var(--ink)] text-[var(--bg)] hover:opacity-90 disabled:opacity-30 transition-opacity cursor-pointer"
+                    aria-label="Send message"
+                  >
+                    <ArrowUp className="h-4 w-4" />
+                  </button>
+                )}
               </div>
             </form>
           </div>
@@ -1267,6 +1393,45 @@ export default function App() {
       )}
 
 
+      {/* Meta Session Branch Warning Modal */}
+      {metaBranchConfirm && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 backdrop-blur-[2px] p-4">
+          <div className="w-full max-w-md rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-6 shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400">
+                <AlertTriangle className="h-5 w-5" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="font-serif text-xl leading-tight">Branching a Meta Session</h3>
+                <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
+                  The new branched session will copy this conversation up to this point, but it{' '}
+                  <strong className="text-[var(--ink)]">will not be a Meta Session</strong> — it will be a regular session without live cross-session awareness.
+                </p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={branching}
+                onClick={() => setMetaBranchConfirm(null)}
+                className="rounded-xl border border-[var(--border)] px-4 py-2 text-xs font-medium text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={branching}
+                onClick={() => performBranchSession(metaBranchConfirm.messageId)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--ink)] px-4 py-2 text-xs font-medium text-[var(--bg)] hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              >
+                <GitFork className="h-3.5 w-3.5" />
+                {branching ? 'Branching…' : 'Branch Anyway'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Create Bot Modal */}
       <CreateBotModal
         open={creatingBot}
@@ -1287,6 +1452,7 @@ export default function App() {
         onUpdated={(updated) => {
           setStudioBot(updated);
           qc.invalidateQueries({ queryKey: ['bots'] });
+          qc.invalidateQueries({ queryKey: ['mcp-tools'] });
         }}
         onDeleted={(deletedId) => {
           if (selectedBotId === deletedId) setSelectedBotId('');
@@ -1349,6 +1515,7 @@ export default function App() {
           qc.invalidateQueries({ queryKey: ['remotes'] });
           qc.invalidateQueries({ queryKey: ['remote-bots'] });
           qc.invalidateQueries({ queryKey: ['remote-sessions'] });
+          qc.invalidateQueries({ queryKey: ['mcp-tools'] });
         }}
       />
     </div>

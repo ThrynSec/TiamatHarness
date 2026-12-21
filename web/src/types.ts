@@ -77,6 +77,19 @@ export interface RemoteServer {
   last_checked_at?: string;
 }
 
+export interface MCPServerStatus {
+  name: string;
+  transport: 'stdio' | 'http' | 'sse' | string;
+  command?: string;
+  args?: string[];
+  url?: string;
+  requires_approval?: string[];
+  status: 'connected' | 'connecting' | 'error' | string;
+  tool_count: number;
+  tools?: string[];
+  last_error?: string;
+}
+
 export interface Session {
   id: string;
   kind: 'bot_chat' | 'heartbeat' | 'discord' | 'team' | 'meta_bot' | 'meta_team';

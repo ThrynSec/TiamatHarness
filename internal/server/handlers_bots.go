@@ -121,6 +121,54 @@ func (s *Server) handleUpdateBotSwarmModels(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, updatedRT.Snapshot())
 }
 
+func (s *Server) handleUpdateBotMCPAllowlist(w http.ResponseWriter, r *http.Request) {
+	if s.bots == nil {
+		writeError(w, http.StatusServiceUnavailable, "bot manager unavailable")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	rt, ok := s.bots.Get(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "bot not found")
+		return
+	}
+	u, _ := currentUser(r.Context())
+	if !s.canManageBot(u, rt.Snapshot()) {
+		writeError(w, http.StatusForbidden, "only the bot owner or superadmin can update MCP access")
+		return
+	}
+	var body struct {
+		MCPAllowlist []string `json:"mcp_allowlist"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	seen := make(map[string]bool)
+	var clean []string
+	for _, raw := range body.MCPAllowlist {
+		entry := strings.TrimSpace(raw)
+		if entry == "" || seen[entry] {
+			continue
+		}
+		seen[entry] = true
+		clean = append(clean, entry)
+	}
+	cfg := rt.Snapshot().Config
+	cfg.MCPAllowlist = clean
+	yamlBytes, err := yaml.Marshal(cfg)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	updatedRT, err := s.bots.UpdateFile(id, "bot.yaml", string(yamlBytes))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, updatedRT.Snapshot())
+}
+
 func (s *Server) handleOpenBotMetaSession(w http.ResponseWriter, r *http.Request) {
 	if s.bots == nil {
 		writeError(w, http.StatusServiceUnavailable, "bot manager not initialized")

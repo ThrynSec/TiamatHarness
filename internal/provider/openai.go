@@ -161,7 +161,10 @@ func (c *OpenAIClient) StreamChat(ctx context.Context, req ChatRequest) (<-chan 
 		om := openAIMessage{
 			Role:       m.Role,
 			ToolCallID: m.ToolCallID,
-			Name:       m.Name,
+		}
+		// Only attach `name` on tool messages; providers like Mistral strictly forbid `name` on assistant/user messages (HTTP 422).
+		if m.Role == "tool" {
+			om.Name = m.Name
 		}
 		if len(m.Parts) > 0 {
 			parts := make([]map[string]any, 0, len(m.Parts))

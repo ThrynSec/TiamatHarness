@@ -1,4 +1,4 @@
-import type { AppDefaults, Attachment, AuthMeResponse, BotDiscordStatus, BotSnapshot, ExecutionMode, Message, ProviderConfig, RemoteServer, Session, TeamConfig, User, WorkspaceFileResponse } from './types';
+import type { AppDefaults, Attachment, AuthMeResponse, BotDiscordStatus, BotSnapshot, ExecutionMode, MCPServerStatus, Message, ProviderConfig, RemoteServer, Session, TeamConfig, User, WorkspaceFileResponse } from './types';
 
 function apiBase(remoteId?: string): string {
   return remoteId ? `/api/remotes/${encodeURIComponent(remoteId)}` : '/api';
@@ -80,6 +80,11 @@ export const api = {
     req<BotSnapshot>(`/api/bots/${encodeURIComponent(botId)}/swarm-models`, {
       method: 'PUT',
       body: JSON.stringify({ swarm_allowed_models: swarmAllowedModels }),
+    }),
+  updateBotMCPAllowlist: (botId: string, mcpAllowlist: string[]) =>
+    req<BotSnapshot>(`/api/bots/${encodeURIComponent(botId)}/mcp-allowlist`, {
+      method: 'PUT',
+      body: JSON.stringify({ mcp_allowlist: mcpAllowlist }),
     }),
   deleteBot: (botId: string) =>
     req<void>(`/api/bots/${encodeURIComponent(botId)}`, { method: 'DELETE' }),
@@ -174,8 +179,62 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  cancelSessionTurn: (sessionId: string, remoteId?: string) =>
+    req<{ cancelled: boolean }>(`${apiBase(remoteId)}/sessions/${encodeURIComponent(sessionId)}/cancel`, {
+      method: 'POST',
+    }),
+  regenerateSessionTurn: (
+    sessionId: string,
+    body: {
+      provider?: string;
+      model?: string;
+      reasoning_effort?: string;
+      execution_mode?: ExecutionMode;
+    },
+    remoteId?: string
+  ) =>
+    req<{ regenerating: boolean; last_user_message_id: string }>(
+      `${apiBase(remoteId)}/sessions/${encodeURIComponent(sessionId)}/regenerate`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }
+    ),
+  forkSession: (
+    sessionId: string,
+    body?: { up_to_message_id?: string; title?: string },
+    remoteId?: string
+  ) =>
+    req<Session>(`${apiBase(remoteId)}/sessions/${encodeURIComponent(sessionId)}/fork`, {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
   sessionStreamUrl: (sessionId: string, remoteId?: string) =>
     `${apiBase(remoteId)}/sessions/${encodeURIComponent(sessionId)}/stream`,
+  listMCPServers: () => req<{ servers: MCPServerStatus[] }>('/api/mcp/servers'),
+  upsertMCPServer: (body: {
+    name: string;
+    transport: 'stdio' | 'http' | 'sse';
+    command?: string;
+    args?: string[];
+    env?: Record<string, string>;
+    url?: string;
+    headers?: Record<string, string>;
+    requires_approval?: string[];
+  }) =>
+    req<{ servers: MCPServerStatus[]; warning?: string }>('/api/mcp/servers', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  reconnectMCPServer: (name: string) =>
+    req<{ servers: MCPServerStatus[]; warning?: string }>(
+      `/api/mcp/servers/${encodeURIComponent(name)}/reconnect`,
+      { method: 'POST' }
+    ),
+  deleteMCPServer: (name: string) =>
+    req<{ servers: MCPServerStatus[] }>(`/api/mcp/servers/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    }),
   listMCPTools: (botId?: string) =>
     req<{ tools: { name: string; description?: string }[] }>(
       `/api/mcp/tools${botId ? `?bot_id=${encodeURIComponent(botId)}` : ''}`

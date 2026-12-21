@@ -112,6 +112,7 @@ export function useSessionStream(
     es.addEventListener('tool_start', (e) => {
       const data = JSON.parse((e as MessageEvent).data) as { call_id: string; name: string; args: string };
       setLiveSegments((prev) => [...prev, { kind: 'tool', tool: { ...data, status: 'running' } }]);
+      setIsStreaming(true);
     });
 
     es.addEventListener('tool_end', (e) => {
@@ -177,6 +178,16 @@ export function useSessionStream(
       setLiveSegments([]);
       setPendingApprovals([]);
       playDoneSound();
+      qc.invalidateQueries({ queryKey: ['session', activeRemoteId, activeSessionId] });
+      qc.invalidateQueries({ queryKey: ['session-traces', activeRemoteId, activeSessionId] });
+      qc.invalidateQueries({ queryKey: ['sessions'] });
+      qc.invalidateQueries({ queryKey: ['remote-sessions'] });
+    });
+
+    es.addEventListener('turn_cancelled', () => {
+      setIsStreaming(false);
+      setLiveSegments([]);
+      setPendingApprovals([]);
       qc.invalidateQueries({ queryKey: ['session', activeRemoteId, activeSessionId] });
       qc.invalidateQueries({ queryKey: ['session-traces', activeRemoteId, activeSessionId] });
       qc.invalidateQueries({ queryKey: ['sessions'] });
@@ -298,5 +309,6 @@ export function useSessionStream(
     streamError,
     setStreamError,
     isStreaming,
+    setIsStreaming,
   };
 }

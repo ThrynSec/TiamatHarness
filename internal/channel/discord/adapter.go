@@ -232,8 +232,17 @@ func (a *BotAdapter) IsAdmin(userID string) bool {
 	return false
 }
 
+var discordPrivilegedBuiltins = map[string]bool{
+	"run_python":        true,
+	"workspace_write":   true,
+	"upgrade_skills":    true,
+	"upgrade_heartbeat": true,
+	"spawn_swarm_agent": true,
+}
+
 // CanUseTool enforces Discord Security Trust Tiers:
-// Non-admin Discord users are blocked from privileged local_mcp_tools and restricted to safe discord_tools.
+// Non-admin Discord users are blocked from privileged local_mcp_tools and high-risk built-ins,
+// and restricted to safe discord_tools.
 func (a *BotAdapter) CanUseTool(userID, toolName string) bool {
 	if a.IsAdmin(userID) {
 		return true
@@ -252,7 +261,10 @@ func (a *BotAdapter) CanUseTool(userID, toolName string) bool {
 		}
 		return false
 	}
-	// Default-deny namespaced local MCP tools for non-admin Discord users.
+	// Default-deny namespaced local MCP tools and high-risk host built-ins for non-admin Discord users.
+	if discordPrivilegedBuiltins[toolName] {
+		return false
+	}
 	return !strings.Contains(toolName, "__")
 }
 

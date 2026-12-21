@@ -106,8 +106,8 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusNotFound, "session not found")
 		return
 	}
-	if u, ok := currentUser(r.Context()); !ok || !s.canAccessSession(u, sess) {
-		writeError(w, http.StatusForbidden, "access denied to private session")
+	if u, ok := currentUser(r.Context()); !ok || !s.canManageSession(u, sess) {
+		writeError(w, http.StatusForbidden, "only the session owner can upload attachments to this session")
 		return
 	}
 

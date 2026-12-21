@@ -421,3 +421,239 @@ func TestSessionWorkspaceFileEndpoint(t *testing.T) {
 		t.Fatalf("workspace_read should not trigger file_edited")
 	}
 }
+
+func TestAuditF06F07F08SecurityRegressions(t *testing.T) {
+	homeDir := t.TempDir()
+	cfg := &config.Config{
+		HomeDir:  homeDir,
+		Defaults: config.DefaultsConfig{AdminSeeAll: true},
+	}
+	st, err := store.Open(filepath.Join(homeDir, "tiamat.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	reg, _ := provider.NewRegistry(cfg)
+	bm, _ := bot.NewManager(filepath.Join(homeDir, "bots"), filepath.Join(homeDir, "workspaces"))
+	defer bm.Close()
+
+	srv := New(cfg, st, reg)
+	srv.SetBots(bm)
+	srv.EnableAuth("desktop-tok")
+	ts := httptest.NewServer(srv.Router())
+	defer ts.Close()
+
+	ctx := context.Background()
+	// Create a regular owner user (alice) and a web admin user (bob)
+	alice, _ := st.CreateUser(ctx, store.User{Username: "alice", PasswordHash: "dummy-hash", Role: "user"})
+	bob, _ := st.CreateUser(ctx, store.User{Username: "bob", PasswordHash: "dummy-hash", Role: "admin"})
+	_ = st.CreateAuthSession(ctx, "tok-alice", alice.ID, time.Hour)
+	_ = st.CreateAuthSession(ctx, "tok-bob", bob.ID, time.Hour)
+
+	doAs := func(tok, method, path, body string) *http.Response {
+		req, _ := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: tok})
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		return resp
+	}
+
+	// F-06: Credentialed CORS must reject arbitrary localhost ports
+	corsReq, _ := http.NewRequest(http.MethodOptions, ts.URL+"/api/health", nil)
+	corsReq.Header.Set("Origin", "http://127.0.0.1:59999")
+	corsResp, _ := http.DefaultClient.Do(corsReq)
+	corsResp.Body.Close()
+	if got := corsResp.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("F-06 breach: arbitrary localhost port reflected in ACAO: %q", got)
+	}
+	// Exact serving origin must still be accepted
+	sameReq, _ := http.NewRequest(http.MethodOptions, ts.URL+"/api/health", nil)
+	sameReq.Header.Set("Origin", ts.URL)
+	sameResp, _ := http.DefaultClient.Do(sameReq)
+	sameResp.Body.Close()
+	if got := sameResp.Header.Get("Access-Control-Allow-Origin"); got != ts.URL {
+		t.Fatalf("expected exact origin %q in ACAO, got %q", ts.URL, got)
+	}
+
+	// F-07: Admin with AdminSeeAll=true can READ alice's bot & session, but CANNOT edit or delete them
+	_, _ = bm.CreateBot(bot.CreateBotInput{ID: "alice-bot", Name: "Alice Bot", OwnerID: alice.ID, Visibility: "private"})
+	aliceSess, _ := st.CreateSession(ctx, store.Session{Kind: "bot_chat", BotID: "alice-bot", UserID: alice.ID, Title: "Alice Private"})
+
+	// Bob (admin, see-all=true) CAN read
+	rReadBot := doAs("tok-bob", http.MethodGet, "/api/bots/alice-bot", "")
+	rReadBot.Body.Close()
+	if rReadBot.StatusCode != http.StatusOK {
+		t.Fatalf("expected admin see-all to read alice-bot, got %d", rReadBot.StatusCode)
+	}
+	rReadSess := doAs("tok-bob", http.MethodGet, "/api/sessions/"+aliceSess.ID, "")
+	rReadSess.Body.Close()
+	if rReadSess.StatusCode != http.StatusOK {
+		t.Fatalf("expected admin see-all to read alice session, got %d", rReadSess.StatusCode)
+	}
+
+	// Bob CANNOT mutate or delete alice's bot or session
+	rEditBot := doAs("tok-bob", http.MethodPut, "/api/bots/alice-bot/files/SOUL.md", `{"content":"hijacked"}`)
+	rEditBot.Body.Close()
+	if rEditBot.StatusCode != http.StatusForbidden {
+		t.Fatalf("F-07 breach: admin see-all edited alice's bot (status %d)", rEditBot.StatusCode)
+	}
+	rDelBot := doAs("tok-bob", http.MethodDelete, "/api/bots/alice-bot", "")
+	rDelBot.Body.Close()
+	if rDelBot.StatusCode != http.StatusForbidden {
+		t.Fatalf("F-07 breach: admin see-all deleted alice's bot (status %d)", rDelBot.StatusCode)
+	}
+	rDelSess := doAs("tok-bob", http.MethodDelete, "/api/sessions/"+aliceSess.ID, "")
+	rDelSess.Body.Close()
+	if rDelSess.StatusCode != http.StatusForbidden {
+		t.Fatalf("F-07 breach: admin see-all deleted alice's session (status %d)", rDelSess.StatusCode)
+	}
+
+	// F-08: Orphaned trace listing must fail closed (404), never return traces when session does not exist
+	_, _ = st.InsertTrace(ctx, store.Trace{SessionID: "orphaned-sess-999", Kind: "mcp_tool", Status: "ok", PayloadJSON: `{"secret":"leak"}`})
+	rOrphan := doAs("tok-alice", http.MethodGet, "/api/sessions/orphaned-sess-999/traces", "")
+	rOrphan.Body.Close()
+	if rOrphan.StatusCode != http.StatusNotFound {
+		t.Fatalf("F-08 breach: expected 404 for orphaned session traces, got %d", rOrphan.StatusCode)
+	}
+}
+
+func TestCancelRegenerateAndMetaFork(t *testing.T) {
+	callCount := 0
+	started := make(chan struct{}, 2)
+	blockFirst := make(chan struct{})
+
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callCount++
+		n := callCount
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		if n == 1 {
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Partial \"}}]}\n\n")
+			flusher.Flush()
+			started <- struct{}{}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-blockFirst:
+			}
+			return
+		}
+		reply := fmt.Sprintf("Fresh answer #%d", n)
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%q},\"finish_reason\":\"stop\"}]}\n\n", reply)
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	}))
+	defer mockLLM.Close()
+	defer close(blockFirst)
+
+	homeDir := t.TempDir()
+	cfg := &config.Config{
+		HomeDir:  homeDir,
+		Defaults: config.DefaultsConfig{Provider: "mock", Model: "m1"},
+		Providers: []config.ProviderConfig{
+			{Name: "mock", Protocol: "openai", BaseURL: mockLLM.URL, Models: []config.ModelConfig{{ID: "m1"}}},
+		},
+	}
+	st, err := store.Open(filepath.Join(homeDir, "tiamat.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	reg, _ := provider.NewRegistry(cfg)
+	srv := New(cfg, st, reg)
+	srv.SetHarness(harness.New(st, nil, reg, filepath.Join(homeDir, "workspaces")))
+	ts := httptest.NewServer(srv.Router())
+	defer ts.Close()
+
+	// Create a Meta Session to test cancel, regenerate, and meta->regular branching
+	ctx := context.Background()
+	metaSess, err := st.CreateSession(ctx, store.Session{
+		Kind:       "meta_bot",
+		BotID:      "darky",
+		ExternalID: "meta:bot:superadmin:darky",
+		Title:      "Darky — Meta Session",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Start a slow turn and cancel it mid-stream via POST /cancel
+	events, unsub := srv.Hub().Subscribe(metaSess.ID)
+	defer unsub()
+
+	resp, err := http.Post(ts.URL+"/api/sessions/"+metaSess.ID+"/messages", "application/json", strings.NewReader(`{"content":"Hello","provider":"mock","model":"m1"}`))
+	if err != nil || resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST message failed: err=%v resp=%v", err, resp)
+	}
+	resp.Body.Close()
+
+	<-started
+	cancelResp, err := http.Post(ts.URL+"/api/sessions/"+metaSess.ID+"/cancel", "application/json", nil)
+	if err != nil || cancelResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST cancel failed: err=%v resp=%v", err, cancelResp)
+	}
+	var cancelRes struct{ Cancelled bool `json:"cancelled"` }
+	_ = json.NewDecoder(cancelResp.Body).Decode(&cancelRes)
+	cancelResp.Body.Close()
+	if !cancelRes.Cancelled {
+		t.Fatal("expected cancelled=true")
+	}
+
+	// Wait for turn_cancelled event
+	deadline := time.After(3 * time.Second)
+	gotCancelled := false
+	for !gotCancelled {
+		select {
+		case evt := <-events:
+			if evt.Type == "turn_cancelled" {
+				gotCancelled = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for turn_cancelled event")
+		}
+	}
+
+	// 2. Regenerate the answer via POST /regenerate
+	regenResp, err := http.Post(ts.URL+"/api/sessions/"+metaSess.ID+"/regenerate", "application/json", strings.NewReader(`{"provider":"mock","model":"m1"}`))
+	if err != nil || regenResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST regenerate failed: err=%v resp=%v", err, regenResp)
+	}
+	regenResp.Body.Close()
+
+	deadline2 := time.After(3 * time.Second)
+	gotSaved := false
+	for !gotSaved {
+		select {
+		case evt := <-events:
+			if evt.Type == "message_saved" {
+				gotSaved = true
+			}
+		case <-deadline2:
+			t.Fatal("timed out waiting for regenerated message_saved")
+		}
+	}
+
+	msgs, _ := st.ListMessages(ctx, metaSess.ID)
+	if len(msgs) != 2 || msgs[1].Role != "assistant" || msgs[1].Content != "Fresh answer #2" {
+		t.Fatalf("expected regenerated answer replacing partial reply, got %+v", msgs)
+	}
+
+	// 3. Branching a Meta Session produces a regular bot_chat session (NOT meta_bot)
+	forkResp, err := http.Post(ts.URL+"/api/sessions/"+metaSess.ID+"/fork", "application/json", strings.NewReader(`{}`))
+	if err != nil || forkResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST fork failed: err=%v resp=%v", err, forkResp)
+	}
+	var forked store.Session
+	_ = json.NewDecoder(forkResp.Body).Decode(&forked)
+	forkResp.Body.Close()
+	if forked.Kind != "bot_chat" {
+		t.Fatalf("expected forked meta_bot session to become regular bot_chat, got %q", forked.Kind)
+	}
+	forkedMsgs, _ := st.ListMessages(ctx, forked.ID)
+	if len(forkedMsgs) != 2 {
+		t.Fatalf("expected 2 copied messages in branched session, got %d", len(forkedMsgs))
+	}
+}

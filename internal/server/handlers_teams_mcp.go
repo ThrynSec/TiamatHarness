@@ -4,16 +4,127 @@ import (
 	"encoding/json"
 	"github.com/go-chi/chi/v5"
 	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"tiamat-harness/internal/config"
 	"tiamat-harness/internal/harness"
 	"tiamat-harness/internal/provider"
 	"tiamat-harness/internal/store"
 	"tiamat-harness/internal/team"
 )
 
+var validMCPServerName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$`)
+
 func (s *Server) handleListMCPServers(w http.ResponseWriter, r *http.Request) {
 	if s.mcp == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"servers": []any{}})
 		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"servers": s.mcp.ListServers()})
+}
+
+func (s *Server) handleUpsertMCPServer(w http.ResponseWriter, r *http.Request) {
+	if s.mcp == nil {
+		writeError(w, http.StatusServiceUnavailable, "mcp manager not initialized")
+		return
+	}
+	var body struct {
+		Name             string            `json:"name"`
+		Transport        string            `json:"transport"`
+		Command          string            `json:"command"`
+		Args             []string          `json:"args"`
+		Env              map[string]string `json:"env"`
+		URL              string            `json:"url"`
+		Headers          map[string]string `json:"headers"`
+		RequiresApproval []string          `json:"requires_approval"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	name := strings.TrimSpace(body.Name)
+	if !validMCPServerName.MatchString(name) {
+		writeError(w, http.StatusBadRequest, "server name must use letters, digits, hyphens, or underscores (max 48 chars)")
+		return
+	}
+	tr := strings.ToLower(strings.TrimSpace(body.Transport))
+	if tr == "" {
+		tr = "stdio"
+	}
+	cfg := config.MCPServerConfig{
+		Transport:        tr,
+		RequiresApproval: body.RequiresApproval,
+	}
+	switch tr {
+	case "stdio":
+		cmd := strings.TrimSpace(body.Command)
+		if cmd == "" {
+			writeError(w, http.StatusBadRequest, "command is required for stdio transport")
+			return
+		}
+		cfg.Command = cmd
+		cfg.Args = body.Args
+		cfg.Env = body.Env
+	case "http", "streamable_http", "sse":
+		rawURL := strings.TrimSpace(body.URL)
+		u, err := url.Parse(rawURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			writeError(w, http.StatusBadRequest, "a valid http:// or https:// URL is required for "+tr+" transport")
+			return
+		}
+		cfg.URL = rawURL
+		cfg.Headers = body.Headers
+	default:
+		writeError(w, http.StatusBadRequest, "unsupported transport (expected stdio, http, or sse)")
+		return
+	}
+
+	if s.cfg.MCPServers == nil {
+		s.cfg.MCPServers = make(map[string]config.MCPServerConfig)
+	}
+	s.cfg.MCPServers[name] = cfg
+	if err := config.Save(s.cfg); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to save config: "+err.Error())
+		return
+	}
+
+	connectErr := s.mcp.AddServer(r.Context(), name, cfg)
+	resp := map[string]any{
+		"servers": s.mcp.ListServers(),
+	}
+	if connectErr != nil {
+		resp["warning"] = connectErr.Error()
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleReconnectMCPServer(w http.ResponseWriter, r *http.Request) {
+	if s.mcp == nil {
+		writeError(w, http.StatusServiceUnavailable, "mcp manager not initialized")
+		return
+	}
+	name := chi.URLParam(r, "name")
+	err := s.mcp.ReconnectServer(r.Context(), name)
+	resp := map[string]any{
+		"servers": s.mcp.ListServers(),
+	}
+	if err != nil {
+		resp["warning"] = err.Error()
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleDeleteMCPServer(w http.ResponseWriter, r *http.Request) {
+	if s.mcp == nil {
+		writeError(w, http.StatusServiceUnavailable, "mcp manager not initialized")
+		return
+	}
+	name := chi.URLParam(r, "name")
+	s.mcp.RemoveServer(name)
+	if s.cfg.MCPServers != nil {
+		delete(s.cfg.MCPServers, name)
+		_ = config.Save(s.cfg)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"servers": s.mcp.ListServers()})
 }
@@ -45,7 +156,7 @@ func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
 	}
 	sess, err := s.store.GetSession(r.Context(), sessID)
 	caller, hasUser := currentUser(r.Context())
-	if err != nil || !hasUser || !s.canAccessSession(caller, sess) {
+	if err != nil || !hasUser || !s.canManageSession(caller, sess) {
 		writeError(w, http.StatusForbidden, "access denied to approval")
 		return
 	}

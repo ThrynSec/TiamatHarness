@@ -281,4 +281,18 @@ print(open("probe.txt").read())
 	if err == nil || strings.Contains(out, "SQLite format 3") {
 		t.Fatalf("F1 DB ESCAPE! darky read tiamat.db: err=%v out=%q", err, out)
 	}
+
+	// 7. F-02 Write confinement outside workspace: writing to a Medium-IL directory outside workDir must be denied.
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "canary.txt")
+	if err := os.WriteFile(outsideFile, []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err = h.RunPython(ctx, "darky", "", `open(r"`+outsideFile+`", "w").write("tampered")`)
+	if err == nil {
+		t.Fatalf("F-02 WRITE ESCAPE! darky wrote outside workspace: out=%q", out)
+	}
+	if b, _ := os.ReadFile(outsideFile); string(b) != "original" {
+		t.Fatalf("F-02 WRITE ESCAPE! outside canary modified: %q", string(b))
+	}
 }

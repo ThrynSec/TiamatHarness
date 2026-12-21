@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Cpu,
   GitBranch,
+  GripHorizontal,
   Loader2,
   Users,
   X,
@@ -39,6 +40,54 @@ export const SwarmMonitorWindow: React.FC<SwarmMonitorWindowProps> = ({
   onClose,
 }) => {
   const [minimized, setMinimized] = useState(false);
+  const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const boxRef = useRef<HTMLDivElement>(null);
+  const dragOffsetRef = useRef<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
+
+  const clampPos = useCallback((x: number, y: number) => {
+    const rect = boxRef.current?.getBoundingClientRect();
+    const w = rect?.width ?? 320;
+    const h = rect?.height ?? 200;
+    const maxX = Math.max(8, window.innerWidth - w - 8);
+    const maxY = Math.max(8, window.innerHeight - h - 8);
+    return {
+      x: Math.min(maxX, Math.max(8, x)),
+      y: Math.min(maxY, Math.max(8, y)),
+    };
+  }, []);
+
+  const handleHeaderMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || (e.target as HTMLElement).closest('button')) return;
+    e.preventDefault();
+    const rect = boxRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    dragOffsetRef.current = { dx: e.clientX - rect.left, dy: e.clientY - rect.top };
+    setPos({ x: rect.left, y: rect.top });
+    setDragging(true);
+  };
+
+  useEffect(() => {
+    if (!dragging) return;
+    const onMove = (e: MouseEvent) => {
+      const next = clampPos(e.clientX - dragOffsetRef.current.dx, e.clientY - dragOffsetRef.current.dy);
+      setPos(next);
+    };
+    const onUp = () => setDragging(false);
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [dragging, clampPos]);
+
+  useEffect(() => {
+    if (!pos) return;
+    const onResize = () => setPos((prev) => (prev ? clampPos(prev.x, prev.y) : null));
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [pos, clampPos]);
 
   if (!open) return null;
 
@@ -92,10 +141,23 @@ export const SwarmMonitorWindow: React.FC<SwarmMonitorWindowProps> = ({
   const runningCount = workers.filter((w) => w.status === 'running').length;
 
   return (
-    <div className="fixed bottom-24 right-5 z-40 w-80 overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]/95 shadow-2xl backdrop-blur-md">
-      {/* Mini-Window Header */}
-      <div className="flex items-center justify-between border-b border-[var(--border)] bg-[var(--surface-subtle)]/70 px-3.5 py-2">
+    <div
+      ref={boxRef}
+      style={pos ? { left: `${pos.x}px`, top: `${pos.y}px` } : undefined}
+      className={`fixed z-40 w-80 overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]/95 shadow-2xl backdrop-blur-md ${
+        pos ? '' : 'bottom-24 right-5'
+      }`}
+    >
+      {/* Draggable Mini-Window Header */}
+      <div
+        onMouseDown={handleHeaderMouseDown}
+        title="Drag to move Swarm Monitor"
+        className={`flex items-center justify-between border-b border-[var(--border)] bg-[var(--surface-subtle)]/70 px-3.5 py-2 select-none ${
+          dragging ? 'cursor-grabbing' : 'cursor-grab'
+        }`}
+      >
         <div className="flex items-center gap-2 text-xs font-semibold">
+          <GripHorizontal className="h-3.5 w-3.5 text-[var(--ink-muted)] opacity-60" />
           <GitBranch className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
           <span>Swarm Monitor</span>
           {runningCount > 0 ? (

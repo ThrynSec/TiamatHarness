@@ -138,8 +138,8 @@ func (s *Server) handleUpdateSessionWorkspace(w http.ResponseWriter, r *http.Req
 		return
 	}
 	u, ok := currentUser(r.Context())
-	if !ok || !s.canAccessSession(u, sess) {
-		writeError(w, http.StatusForbidden, "access denied to private session")
+	if !ok || !s.canManageSession(u, sess) {
+		writeError(w, http.StatusForbidden, "only the session owner can modify this session's workspace")
 		return
 	}
 	var body struct {
@@ -374,8 +374,8 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if u, ok := currentUser(r.Context()); !ok || !s.canAccessSession(u, sess) {
-		writeError(w, http.StatusForbidden, "access denied to private session")
+	if u, ok := currentUser(r.Context()); !ok || !s.canManageSession(u, sess) {
+		writeError(w, http.StatusForbidden, "only the session owner can delete this session")
 		return
 	}
 	if err := s.store.DeleteSession(r.Context(), id); err != nil {
@@ -387,11 +387,19 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListTraces(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	if sess, err := s.store.GetSession(r.Context(), id); err == nil {
-		if u, ok := currentUser(r.Context()); !ok || !s.canAccessSession(u, sess) {
-			writeError(w, http.StatusForbidden, "access denied to private session")
-			return
-		}
+	// F-08: Fail closed on missing session or lookup error — never query traces without authorization.
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if u, ok := currentUser(r.Context()); !ok || !s.canAccessSession(u, sess) {
+		writeError(w, http.StatusForbidden, "access denied to private session")
+		return
 	}
 	traces, err := s.store.ListTraces(r.Context(), id)
 	if err != nil {
@@ -426,8 +434,8 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if u, ok := currentUser(r.Context()); !ok || !s.canAccessSession(u, sess) {
-		writeError(w, http.StatusForbidden, "access denied to private session")
+	if u, ok := currentUser(r.Context()); !ok || !s.canManageSession(u, sess) {
+		writeError(w, http.StatusForbidden, "only the session owner can post messages to this session")
 		return
 	}
 	var req postMessageRequest
@@ -529,6 +537,91 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"message": userMsg,
+	})
+}
+
+func (s *Server) handleCancelSessionTurn(w http.ResponseWriter, r *http.Request) {
+	sessionID := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), sessionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if u, ok := currentUser(r.Context()); !ok || !s.canManageSession(u, sess) {
+		writeError(w, http.StatusForbidden, "only the session owner can cancel a turn")
+		return
+	}
+	cancelled := s.cancelSessionTurn(sessionID)
+	writeJSON(w, http.StatusOK, map[string]any{"cancelled": cancelled})
+}
+
+func (s *Server) handleRegenerateMessage(w http.ResponseWriter, r *http.Request) {
+	sessionID := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), sessionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if u, ok := currentUser(r.Context()); !ok || !s.canManageSession(u, sess) {
+		writeError(w, http.StatusForbidden, "only the session owner can regenerate answers")
+		return
+	}
+	var req postMessageRequest
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+	}
+	// V-01: Reject per-request yolo escalation from non-admins.
+	if req.ExecutionMode == mcp.ExecModeYOLO {
+		caller, hasU := currentUser(r.Context())
+		if !hasU || !isAdminRole(caller.Role) {
+			writeError(w, http.StatusForbidden, "admin privileges required for yolo execution mode")
+			return
+		}
+	}
+
+	s.cancelSessionTurn(sessionID)
+
+	msgs, err := s.store.ListMessages(r.Context(), sessionID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var lastUser *store.Message
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "user" {
+			m := msgs[i]
+			lastUser = &m
+			break
+		}
+	}
+	if lastUser == nil {
+		writeError(w, http.StatusBadRequest, "no user message to regenerate from")
+		return
+	}
+
+	if _, err := s.store.DeleteMessagesAfter(r.Context(), sessionID, lastUser.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	req.Content = lastUser.Content
+	req.AuthorName = lastUser.AuthorName
+	go s.runLLMTurn(context.Background(), sess, req)
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"regenerating":         true,
+		"last_user_message_id": lastUser.ID,
 	})
 }
 

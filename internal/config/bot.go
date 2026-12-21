@@ -11,6 +11,7 @@ type BotConfig struct {
 	Model        string           `yaml:"model,omitempty" json:"model,omitempty"`
 	Avatar             AvatarConfig     `yaml:"avatar,omitempty" json:"avatar"`
 	MCPAllowlist       []string         `yaml:"mcp_allowlist,omitempty" json:"mcp_allowlist,omitempty"`
+	BuiltinAllowlist   *[]string        `yaml:"builtin_allowlist,omitempty" json:"builtin_allowlist,omitempty"` // nil = all built-ins (subject to execution policy); non-nil = strict allowlist enforced in ListTools & Execute
 	SwarmAllowedModels []string         `yaml:"swarm_allowed_models,omitempty" json:"swarm_allowed_models,omitempty"` // ["provider/model", ...] overrides global default when non-empty
 	Discord            DiscordBotConfig `yaml:"discord,omitempty" json:"discord"`
 }

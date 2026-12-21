@@ -333,6 +333,20 @@ func (s *Store) DeleteSession(ctx context.Context, id string) error {
 	return nil
 }
 
+// DeleteMessagesAfter deletes all messages in sessionID inserted after afterMessageID.
+func (s *Store) DeleteMessagesAfter(ctx context.Context, sessionID, afterMessageID string) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `
+		DELETE FROM messages
+		WHERE session_id = ?
+		  AND rowid > (SELECT rowid FROM messages WHERE id = ? AND session_id = ?)
+	`, sessionID, afterMessageID, sessionID)
+	if err != nil {
+		return 0, fmt.Errorf("delete messages after %s: %w", afterMessageID, err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 func (s *Store) AppendMessage(ctx context.Context, msg Message) (Message, error) {
 	if msg.ID == "" {
 		msg.ID = uuid.NewString()

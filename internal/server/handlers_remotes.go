@@ -15,17 +15,27 @@ func (s *Server) SetRemotes(rm *remote.Manager) {
 	s.remotes = rm
 }
 
-func (s *Server) handleListRemotes(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleListRemotes(w http.ResponseWriter, r *http.Request) {
 	if s.remotes == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"remotes": []any{}})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"remotes": s.remotes.List()})
+	u, ok := currentUser(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"remotes": s.remotes.ListForOwner(u.ID)})
 }
 
 func (s *Server) handleConnectRemote(w http.ResponseWriter, r *http.Request) {
 	if s.remotes == nil {
 		writeError(w, http.StatusServiceUnavailable, "remote manager unavailable")
+		return
+	}
+	u, ok := currentUser(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
 	var body struct {
@@ -38,7 +48,7 @@ func (s *Server) handleConnectRemote(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	srv, err := s.remotes.Connect(r.Context(), body.Name, body.BaseURL, body.Username, body.Password)
+	srv, err := s.remotes.Connect(r.Context(), u.ID, body.Name, body.BaseURL, body.Username, body.Password)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -51,7 +61,16 @@ func (s *Server) handleReauthRemote(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "remote manager unavailable")
 		return
 	}
+	u, ok := currentUser(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	id := chi.URLParam(r, "remoteID")
+	if !s.remotes.CanAccess(id, u.ID) {
+		writeError(w, http.StatusForbidden, "access denied to remote server")
+		return
+	}
 	var body struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -73,7 +92,16 @@ func (s *Server) handleDeleteRemote(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "remote manager unavailable")
 		return
 	}
+	u, ok := currentUser(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	id := chi.URLParam(r, "remoteID")
+	if !s.remotes.CanAccess(id, u.ID) {
+		writeError(w, http.StatusForbidden, "access denied to remote server")
+		return
+	}
 	if err := s.remotes.Delete(id); err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
@@ -86,7 +114,16 @@ func (s *Server) proxyRemote(w http.ResponseWriter, r *http.Request, apiPath str
 		writeError(w, http.StatusServiceUnavailable, "remote manager unavailable")
 		return
 	}
+	u, ok := currentUser(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	remoteID := chi.URLParam(r, "remoteID")
+	if !s.remotes.CanAccess(remoteID, u.ID) {
+		writeError(w, http.StatusForbidden, "access denied to remote server")
+		return
+	}
 	resp, err := s.remotes.DoRequest(
 		r.Context(),
 		remoteID,
@@ -118,7 +155,16 @@ func (s *Server) handleRemoteStream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "remote manager unavailable")
 		return
 	}
+	u, ok := currentUser(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	remoteID := chi.URLParam(r, "remoteID")
+	if !s.remotes.CanAccess(remoteID, u.ID) {
+		writeError(w, http.StatusForbidden, "access denied to remote server")
+		return
+	}
 	sid := chi.URLParam(r, "sid")
 	resp, err := s.remotes.DoRequest(
 		r.Context(),
@@ -205,6 +251,15 @@ func (s *Server) registerRemoteRoutes(r chi.Router) {
 	})
 	r.Post("/remotes/{remoteID}/sessions/{sid}/messages", func(w http.ResponseWriter, req *http.Request) {
 		s.proxyRemote(w, req, "/api/sessions/"+url.PathEscape(chi.URLParam(req, "sid"))+"/messages")
+	})
+	r.Post("/remotes/{remoteID}/sessions/{sid}/cancel", func(w http.ResponseWriter, req *http.Request) {
+		s.proxyRemote(w, req, "/api/sessions/"+url.PathEscape(chi.URLParam(req, "sid"))+"/cancel")
+	})
+	r.Post("/remotes/{remoteID}/sessions/{sid}/regenerate", func(w http.ResponseWriter, req *http.Request) {
+		s.proxyRemote(w, req, "/api/sessions/"+url.PathEscape(chi.URLParam(req, "sid"))+"/regenerate")
+	})
+	r.Post("/remotes/{remoteID}/sessions/{sid}/fork", func(w http.ResponseWriter, req *http.Request) {
+		s.proxyRemote(w, req, "/api/sessions/"+url.PathEscape(chi.URLParam(req, "sid"))+"/fork")
 	})
 	r.Get("/remotes/{remoteID}/sessions/{sid}/stream", s.handleRemoteStream)
 	r.Get("/remotes/{remoteID}/sessions/{sid}/traces", func(w http.ResponseWriter, req *http.Request) {

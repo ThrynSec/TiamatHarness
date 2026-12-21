@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, GitBranch, Globe, KeyRound, Loader2, RefreshCw, Shield, Trash2, UserPlus, Users, X } from 'lucide-react';
+import { CheckCircle2, GitBranch, Globe, KeyRound, Loader2, Plug, RefreshCw, Shield, Trash2, UserPlus, Users, X } from 'lucide-react';
 import { api } from '../api';
-import type { AppDefaults, ExecutionMode, ProviderConfig, RemoteServer, User } from '../types';
+import type { AppDefaults, ExecutionMode, MCPServerStatus, ProviderConfig, RemoteServer, User } from '../types';
 import { SwarmModelsChecklist } from './SwarmModelsChecklist';
 
 interface SettingsModalProps {
@@ -22,7 +22,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onChanged,
 }) => {
   const canManageUsers = currentUser?.role === 'superadmin' || currentUser?.role === 'admin';
-  const [section, setSection] = useState<'providers' | 'swarm' | 'remotes' | 'users'>('providers');
+  const [section, setSection] = useState<'providers' | 'mcp' | 'swarm' | 'remotes' | 'users'>('providers');
   const [selectedName, setSelectedName] = useState<string>('openai');
   const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [baseUrlDraft, setBaseUrlDraft] = useState('');
@@ -46,6 +46,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [reauthId, setReauthId] = useState<string | null>(null);
   const [reauthPass, setReauthPass] = useState('');
 
+  // MCP servers state
+  const [mcpServers, setMcpServers] = useState<MCPServerStatus[]>([]);
+  const [mcpName, setMcpName] = useState('');
+  const [mcpTransport, setMcpTransport] = useState<'stdio' | 'http' | 'sse'>('stdio');
+  const [mcpCommand, setMcpCommand] = useState('');
+  const [mcpArgs, setMcpArgs] = useState('');
+  const [mcpEnv, setMcpEnv] = useState('');
+  const [mcpUrl, setMcpUrl] = useState('');
+  const [mcpHeaders, setMcpHeaders] = useState('');
+  const [mcpApproval, setMcpApproval] = useState('');
+  const [mcpMsg, setMcpMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  const loadMCPServers = () => {
+    api
+      .listMCPServers()
+      .then((res) => setMcpServers(res.servers ?? []))
+      .catch(() => {});
+  };
+
   const loadRemotes = () => {
     api
       .listRemotes()
@@ -67,6 +86,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
     if (open && section === 'remotes') {
       loadRemotes();
+    }
+    if (open && section === 'mcp') {
+      loadMCPServers();
     }
   }, [open, section]);
 
@@ -208,6 +230,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </button>
                 <button
                   type="button"
+                  onClick={() => setSection('mcp')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 font-medium transition-colors cursor-pointer ${
+                    section === 'mcp'
+                      ? 'bg-[var(--ink)] text-[var(--bg)]'
+                      : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  <Plug className="h-3.5 w-3.5" /> MCP
+                </button>
+                <button
+                  type="button"
                   onClick={() => setSection('swarm')}
                   className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 font-medium transition-colors cursor-pointer ${
                     section === 'swarm'
@@ -251,7 +284,299 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
-        {section === 'swarm' && canManageUsers ? (
+        {section === 'mcp' && canManageUsers ? (
+          <div className="flex-1 overflow-y-auto p-6 space-y-6">
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setBusy(true);
+                setMcpMsg(null);
+                try {
+                  // Parse shell-like args (supports quoted tokens)
+                  const parsedArgs: string[] = [];
+                  const argRe = /"([^"]*)"|'([^']*)'|(\S+)/g;
+                  let m: RegExpExecArray | null;
+                  while ((m = argRe.exec(mcpArgs)) !== null) {
+                    parsedArgs.push(m[1] ?? m[2] ?? m[3]);
+                  }
+
+                  const envMap: Record<string, string> = {};
+                  for (const line of mcpEnv.split(/\r?\n/)) {
+                    const idx = line.indexOf('=');
+                    if (idx > 0) {
+                      const k = line.slice(0, idx).trim();
+                      const v = line.slice(idx + 1).trim();
+                      if (k) envMap[k] = v;
+                    }
+                  }
+
+                  const headersMap: Record<string, string> = {};
+                  for (const line of mcpHeaders.split(/\r?\n/)) {
+                    const idx = line.indexOf(':');
+                    if (idx > 0) {
+                      const k = line.slice(0, idx).trim();
+                      const v = line.slice(idx + 1).trim();
+                      if (k) headersMap[k] = v;
+                    }
+                  }
+
+                  const reqApproval = mcpApproval
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean);
+
+                  const res = await api.upsertMCPServer({
+                    name: mcpName.trim(),
+                    transport: mcpTransport,
+                    command: mcpTransport === 'stdio' ? mcpCommand.trim() : undefined,
+                    args: mcpTransport === 'stdio' && parsedArgs.length > 0 ? parsedArgs : undefined,
+                    env: mcpTransport === 'stdio' && Object.keys(envMap).length > 0 ? envMap : undefined,
+                    url: mcpTransport !== 'stdio' ? mcpUrl.trim() : undefined,
+                    headers: mcpTransport !== 'stdio' && Object.keys(headersMap).length > 0 ? headersMap : undefined,
+                    requires_approval: reqApproval.length > 0 ? reqApproval : undefined,
+                  });
+                  setMcpServers(res.servers ?? []);
+                  if (res.warning) {
+                    setMcpMsg({ kind: 'err', text: `Saved, but connection failed: ${res.warning}` });
+                  } else {
+                    setMcpName('');
+                    setMcpCommand('');
+                    setMcpArgs('');
+                    setMcpEnv('');
+                    setMcpUrl('');
+                    setMcpHeaders('');
+                    setMcpApproval('');
+                    setMcpMsg({
+                      kind: 'ok',
+                      text: 'MCP server connected! Grant access to individual bots inside Bot Studio.',
+                    });
+                  }
+                  onChanged();
+                } catch (err) {
+                  setMcpMsg({ kind: 'err', text: err instanceof Error ? err.message : String(err) });
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4 max-w-2xl"
+            >
+              <div className="flex items-center gap-2 text-sm font-semibold">
+                <Plug className="h-4 w-4" /> Connect MCP Server
+              </div>
+              <p className="text-xs text-[var(--ink-muted)]">
+                Connect local (<code>stdio</code>) or remote (<code>http</code> / <code>sse</code>) MCP servers live — no restart required. Then enable each MCP per bot in <strong>Bot Studio</strong>.
+              </p>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-medium text-[var(--ink-muted)] mb-1">Server Name</label>
+                  <input
+                    required
+                    value={mcpName}
+                    onChange={(e) => setMcpName(e.target.value)}
+                    placeholder="filesystem"
+                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 font-mono text-xs focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-[var(--ink-muted)] mb-1">Transport</label>
+                  <select
+                    value={mcpTransport}
+                    onChange={(e) => setMcpTransport(e.target.value as 'stdio' | 'http' | 'sse')}
+                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs focus:outline-none cursor-pointer"
+                  >
+                    <option value="stdio">Local Process (stdio)</option>
+                    <option value="http">Remote Streamable HTTP</option>
+                    <option value="sse">Remote SSE</option>
+                  </select>
+                </div>
+              </div>
+
+              {mcpTransport === 'stdio' ? (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-medium text-[var(--ink-muted)] mb-1">Command</label>
+                      <input
+                        required
+                        value={mcpCommand}
+                        onChange={(e) => setMcpCommand(e.target.value)}
+                        placeholder="npx"
+                        className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 font-mono text-xs focus:outline-none"
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] font-medium text-[var(--ink-muted)] mb-1">Arguments</label>
+                      <input
+                        value={mcpArgs}
+                        onChange={(e) => setMcpArgs(e.target.value)}
+                        placeholder='-y @modelcontextprotocol/server-filesystem "C:/Projects"'
+                        className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 font-mono text-xs focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-[var(--ink-muted)] mb-1">
+                      Environment Variables (optional, one <code>KEY=VALUE</code> per line)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={mcpEnv}
+                      onChange={(e) => setMcpEnv(e.target.value)}
+                      placeholder="GITHUB_TOKEN=ghp_..."
+                      className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 font-mono text-xs focus:outline-none"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-[var(--ink-muted)] mb-1">Endpoint URL</label>
+                    <input
+                      required
+                      value={mcpUrl}
+                      onChange={(e) => setMcpUrl(e.target.value)}
+                      placeholder="https://mcp.example.com/mcp"
+                      className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 font-mono text-xs focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-[var(--ink-muted)] mb-1">
+                      HTTP Headers (optional, one <code>Key: Value</code> per line)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={mcpHeaders}
+                      onChange={(e) => setMcpHeaders(e.target.value)}
+                      placeholder="Authorization: Bearer ..."
+                      className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 font-mono text-xs focus:outline-none"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-[11px] font-medium text-[var(--ink-muted)] mb-1">
+                  Require Human Approval For Tools (optional, comma-separated or <code>*</code>)
+                </label>
+                <input
+                  value={mcpApproval}
+                  onChange={(e) => setMcpApproval(e.target.value)}
+                  placeholder="write_file, delete_file"
+                  className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 font-mono text-xs focus:outline-none"
+                />
+              </div>
+
+              {mcpMsg && (
+                <p className={`text-xs ${mcpMsg.kind === 'ok' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500'}`}>
+                  {mcpMsg.text}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                disabled={busy}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--ink)] px-4 py-2 text-xs font-medium text-[var(--bg)] hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              >
+                {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plug className="h-3.5 w-3.5" />}
+                {busy ? 'Connecting…' : 'Save & Connect MCP'}
+              </button>
+            </form>
+
+            <div className="max-w-2xl space-y-2">
+              <div className="text-xs font-semibold text-[var(--ink-muted)]">
+                Configured MCP Servers ({mcpServers.length})
+              </div>
+              {mcpServers.length === 0 ? (
+                <p className="text-xs text-[var(--ink-muted)]">No MCP servers configured yet.</p>
+              ) : (
+                mcpServers.map((s) => (
+                  <div
+                    key={s.name}
+                    className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-sm font-medium truncate">{s.name}</span>
+                          <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--ink-muted)]">
+                            {s.transport || 'stdio'}
+                          </span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                              s.status === 'connected'
+                                ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                                : s.status === 'connecting'
+                                ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                                : 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                            }`}
+                          >
+                            {s.status === 'connected' ? `Connected · ${s.tool_count} tools` : s.status}
+                          </span>
+                        </div>
+                        <div className="font-mono text-[11px] text-[var(--ink-muted)] truncate mt-0.5">
+                          {s.url || [s.command, ...(s.args ?? [])].filter(Boolean).join(' ')}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={async () => {
+                            setBusy(true);
+                            setMcpMsg(null);
+                            try {
+                              const res = await api.reconnectMCPServer(s.name);
+                              setMcpServers(res.servers ?? []);
+                              if (res.warning) setMcpMsg({ kind: 'err', text: res.warning });
+                              onChanged();
+                            } finally {
+                              setBusy(false);
+                            }
+                          }}
+                          title="Reconnect & refresh tools"
+                          className="rounded-lg p-1.5 text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] cursor-pointer"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={async () => {
+                            if (window.confirm(`Disconnect and remove MCP server "${s.name}"?`)) {
+                              const res = await api.deleteMCPServer(s.name);
+                              setMcpServers(res.servers ?? []);
+                              onChanged();
+                            }
+                          }}
+                          title="Remove MCP server"
+                          className="rounded-lg p-1.5 text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-rose-500 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                    {s.last_error && (
+                      <p className="text-[11px] text-rose-500 font-mono break-all">{s.last_error}</p>
+                    )}
+                    {s.tools && s.tools.length > 0 && (
+                      <div className="flex flex-wrap gap-1 pt-0.5">
+                        {s.tools.map((t) => (
+                          <span
+                            key={t}
+                            className="rounded-md border border-[var(--border)] bg-[var(--bg)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--ink-muted)]"
+                          >
+                            {t.replace(`${s.name}__`, '')}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        ) : section === 'swarm' && canManageUsers ? (
           <div className="flex-1 overflow-y-auto p-6 space-y-4">
             <div className="max-w-3xl space-y-1">
               <h3 className="text-sm font-semibold">Default Allowed Swarm Models</h3>

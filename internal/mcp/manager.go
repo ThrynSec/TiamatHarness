@@ -83,13 +83,39 @@ type managedServer struct {
 	lastError        string
 }
 
-// ServerStatus is returned by the REST API to show active MCP servers.
+// ServerStatus is returned by the REST API to show active MCP servers (never exposes secret env/headers).
 type ServerStatus struct {
-	Name      string `json:"name"`
-	Transport string `json:"transport"`
-	Status    string `json:"status"`
-	ToolCount int    `json:"tool_count"`
-	LastError string `json:"last_error,omitempty"`
+	Name             string   `json:"name"`
+	Transport        string   `json:"transport"`
+	Command          string   `json:"command,omitempty"`
+	Args             []string `json:"args,omitempty"`
+	URL              string   `json:"url,omitempty"`
+	RequiresApproval []string `json:"requires_approval,omitempty"`
+	Status           string   `json:"status"`
+	ToolCount        int      `json:"tool_count"`
+	Tools            []string `json:"tools,omitempty"`
+	LastError        string   `json:"last_error,omitempty"`
+}
+
+type ctxChannelActorKey struct{}
+
+type channelActor struct {
+	channel string
+	actorID string
+}
+
+// WithChannelActor attaches an immutable channel & actor identity (e.g. "discord", userID)
+// to ctx so Manager.Execute enforces channel trust tiers on every tool call (F-05).
+func WithChannelActor(ctx context.Context, channel, actorID string) context.Context {
+	return context.WithValue(ctx, ctxChannelActorKey{}, channelActor{channel: channel, actorID: actorID})
+}
+
+// ChannelActorFromCtx returns the channel and actor identity attached to ctx, if any.
+func ChannelActorFromCtx(ctx context.Context) (string, string) {
+	if v, ok := ctx.Value(ctxChannelActorKey{}).(channelActor); ok {
+		return v.channel, v.actorID
+	}
+	return "", ""
 }
 
 // Manager coordinates MCP servers (stdio, Streamable HTTP/SSE, in-process), built-in tools,
@@ -100,6 +126,8 @@ type Manager struct {
 	builtins               map[string]*builtinTool
 	pendingApprovals       map[string]*ApprovalRequest
 	botAllowlistFn         func(botID string) []string
+	botBuiltinAllowlistFn  func(botID string) ([]string, bool)
+	channelAuthorizerFn    func(botID, channel, actorID, toolName string) bool
 	onApprovalRequired     func(req ApprovalRequest)
 	defaultExecutionModeFn func() string
 	leaderAuthorizer       LeaderAuthorizerFunc
@@ -116,6 +144,21 @@ func NewManager() *Manager {
 func (m *Manager) SetBotAllowlistFunc(fn func(botID string) []string) {
 	m.mu.Lock()
 	m.botAllowlistFn = fn
+	m.mu.Unlock()
+}
+
+// SetBotBuiltinAllowlistFunc sets a resolver for per-bot built-in tool allowlists (F-04).
+// Returning configured=true strictly enforces the returned slice in both ListTools and Execute.
+func (m *Manager) SetBotBuiltinAllowlistFunc(fn func(botID string) ([]string, bool)) {
+	m.mu.Lock()
+	m.botBuiltinAllowlistFn = fn
+	m.mu.Unlock()
+}
+
+// SetChannelAuthorizer sets a callback enforced on every tool call when ctx carries a channel actor (F-05).
+func (m *Manager) SetChannelAuthorizer(fn func(botID, channel, actorID, toolName string) bool) {
+	m.mu.Lock()
+	m.channelAuthorizerFn = fn
 	m.mu.Unlock()
 }
 
@@ -156,6 +199,7 @@ func (m *Manager) ConnectConfigured(ctx context.Context, servers map[string]conf
 }
 
 // AddServer connects a stdio, http (Streamable HTTP), or sse MCP server and discovers its tools.
+// If a server with the same name already exists, its previous connection is closed cleanly first.
 func (m *Manager) AddServer(ctx context.Context, name string, cfg config.MCPServerConfig) error {
 	ms := &managedServer{
 		name:             name,
@@ -168,6 +212,9 @@ func (m *Manager) AddServer(ctx context.Context, name string, cfg config.MCPServ
 	}
 
 	m.mu.Lock()
+	if prev, exists := m.servers[name]; exists && prev.client != nil {
+		_ = prev.client.Close()
+	}
 	m.servers[name] = ms
 	m.mu.Unlock()
 
@@ -179,6 +226,31 @@ func (m *Manager) AddServer(ctx context.Context, name string, cfg config.MCPServ
 		return err
 	}
 	return nil
+}
+
+// RemoveServer closes and unregisters an MCP server by name.
+func (m *Manager) RemoveServer(name string) bool {
+	m.mu.Lock()
+	ms, exists := m.servers[name]
+	if exists {
+		delete(m.servers, name)
+	}
+	m.mu.Unlock()
+	if exists && ms.client != nil {
+		_ = ms.client.Close()
+	}
+	return exists
+}
+
+// ReconnectServer closes any existing client and re-initializes the named MCP server.
+func (m *Manager) ReconnectServer(ctx context.Context, name string) error {
+	m.mu.RLock()
+	ms, exists := m.servers[name]
+	m.mu.RUnlock()
+	if !exists {
+		return fmt.Errorf("mcp server %q not found", name)
+	}
+	return m.AddServer(ctx, name, ms.cfg)
 }
 
 // AddInProcessServer attaches an in-process mark3labs/mcp-go server (ideal for local tools & testing).
@@ -258,7 +330,7 @@ func (m *Manager) initializeAndDiscover(ctx context.Context, ms *managedServer) 
 	initReq.Params.ProtocolVersion = mcptypes.LATEST_PROTOCOL_VERSION
 	initReq.Params.ClientInfo = mcptypes.Implementation{
 		Name:    "tiamat-harness",
-		Version: "0.5.1",
+		Version: "0.7.0",
 	}
 	if _, err := ms.client.Initialize(initCtx, initReq); err != nil {
 		return fmt.Errorf("initialize mcp server %q: %w", ms.name, err)
@@ -290,61 +362,81 @@ func (m *Manager) initializeAndDiscover(ctx context.Context, ms *managedServer) 
 	return nil
 }
 
-// ListServers returns status summaries for all configured MCP servers.
+// ListServers returns status summaries for all configured MCP servers, sorted by name.
 func (m *Manager) ListServers() []ServerStatus {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]ServerStatus, 0, len(m.servers))
 	for _, s := range m.servers {
+		toolNames := make([]string, 0, len(s.tools))
+		for _, t := range s.tools {
+			toolNames = append(toolNames, t.Name)
+		}
+		sort.Strings(toolNames)
 		out = append(out, ServerStatus{
-			Name:      s.name,
-			Transport: s.cfg.Transport,
-			Status:    s.status,
-			ToolCount: len(s.tools),
-			LastError: s.lastError,
+			Name:             s.name,
+			Transport:        s.cfg.Transport,
+			Command:          s.cfg.Command,
+			Args:             s.cfg.Args,
+			URL:              s.cfg.URL,
+			RequiresApproval: s.cfg.RequiresApproval,
+			Status:           s.status,
+			ToolCount:        len(s.tools),
+			Tools:            toolNames,
+			LastError:        s.lastError,
 		})
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
 
-// ListTools returns all tools accessible to botID, filtered by the bot's mcp_allowlist.
+// ListTools returns all tools accessible to botID, filtered by the bot's builtin_allowlist and mcp_allowlist.
 func (m *Manager) ListTools(botID string) []provider.ToolDefinition {
 	m.mu.RLock()
 	allowFn := m.botAllowlistFn
-	var all []provider.ToolDefinition
+	builtinAllowFn := m.botBuiltinAllowlistFn
+	var builtins []provider.ToolDefinition
 	for _, b := range m.builtins {
-		all = append(all, b.def)
+		builtins = append(builtins, b.def)
 	}
+	var externals []provider.ToolDefinition
 	for _, s := range m.servers {
 		if s.status == "connected" {
-			all = append(all, s.tools...)
+			externals = append(externals, s.tools...)
 		}
 	}
 	m.mu.RUnlock()
 
-	if botID == "" || allowFn == nil {
-		sort.Slice(all, func(i, j int) bool { return all[i].Name < all[j].Name })
-		return all
-	}
-	allowlist := allowFn(botID)
-	if len(allowlist) == 0 {
-		// Always allow built-ins even if bot has no external MCP servers allowlisted.
-		var builtinsOnly []provider.ToolDefinition
-		m.mu.RLock()
-		for _, b := range m.builtins {
-			builtinsOnly = append(builtinsOnly, b.def)
+	var filtered []provider.ToolDefinition
+	// 1. Filter built-ins if bot has an explicit builtin_allowlist configured (F-04).
+	if botID != "" && builtinAllowFn != nil {
+		if bAllow, configured := builtinAllowFn(botID); configured {
+			for _, t := range builtins {
+				if matchesAllowlist(t.Name, bAllow) {
+					filtered = append(filtered, t)
+				}
+			}
+		} else {
+			filtered = append(filtered, builtins...)
 		}
-		m.mu.RUnlock()
-		sort.Slice(builtinsOnly, func(i, j int) bool { return builtinsOnly[i].Name < builtinsOnly[j].Name })
-		return builtinsOnly
+	} else {
+		filtered = append(filtered, builtins...)
 	}
 
-	var filtered []provider.ToolDefinition
-	for _, t := range all {
-		if m.isBuiltin(t.Name) || matchesAllowlist(t.Name, allowlist) {
-			filtered = append(filtered, t)
+	// 2. Filter external MCP tools by mcp_allowlist.
+	if botID == "" || allowFn == nil {
+		filtered = append(filtered, externals...)
+	} else {
+		allowlist := allowFn(botID)
+		if len(allowlist) > 0 {
+			for _, t := range externals {
+				if matchesAllowlist(t.Name, allowlist) {
+					filtered = append(filtered, t)
+				}
+			}
 		}
 	}
+
 	sort.Slice(filtered, func(i, j int) bool { return filtered[i].Name < filtered[j].Name })
 	return filtered
 }
@@ -429,13 +521,30 @@ func (m *Manager) enforceExecutionPolicy(ctx context.Context, botID, sessionID, 
 	}
 }
 
-// Execute invokes a built-in or namespaced MCP tool, enforcing allowlists and execution approval policies.
+// Execute invokes a built-in or namespaced MCP tool, enforcing channel trust tiers,
+// per-bot allowlists (for both built-ins and external MCP tools), and execution approval policies.
 func (m *Manager) Execute(ctx context.Context, botID, sessionID, toolName string, args json.RawMessage) (string, error) {
-	// 1. Check built-in tools first.
+	// 0. Enforce channel/actor trust-tier authorization (e.g. Discord non-admin restrictions, F-05).
+	if ch, actor := ChannelActorFromCtx(ctx); ch != "" {
+		m.mu.RLock()
+		chAuth := m.channelAuthorizerFn
+		m.mu.RUnlock()
+		if chAuth == nil || !chAuth(botID, ch, actor, toolName) {
+			return "", fmt.Errorf("tool %q is not authorized for %s user %q", toolName, ch, actor)
+		}
+	}
+
+	// 1. Check built-in tools first (enforcing explicit builtin_allowlist when configured, F-04).
 	m.mu.RLock()
 	bt, isBuiltin := m.builtins[toolName]
+	builtinAllowFn := m.botBuiltinAllowlistFn
 	m.mu.RUnlock()
 	if isBuiltin {
+		if botID != "" && builtinAllowFn != nil {
+			if bAllow, configured := builtinAllowFn(botID); configured && !matchesAllowlist(toolName, bAllow) {
+				return "", fmt.Errorf("built-in tool %q is not allowlisted for bot %q", toolName, botID)
+			}
+		}
 		if err := m.enforceExecutionPolicy(ctx, botID, sessionID, toolName, bt.requiresApproval, false, args); err != nil {
 			return "", err
 		}

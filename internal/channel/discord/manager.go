@@ -58,6 +58,26 @@ func (m *Manager) ConnectEnabledBots() {
 	}
 }
 
+// CanUseTool enforces Discord per-user trust tiers for a bot's tool invocation (F-05).
+// Fails closed if the bot cannot be resolved.
+func (m *Manager) CanUseTool(botID, userID, toolName string) bool {
+	m.mu.Lock()
+	ad := m.adapters[botID]
+	m.mu.Unlock()
+	if ad != nil {
+		return ad.CanUseTool(userID, toolName)
+	}
+	if m.bots == nil {
+		return false
+	}
+	rt, ok := m.bots.Get(botID)
+	if !ok {
+		return false
+	}
+	temp := &BotAdapter{botRT: rt}
+	return temp.CanUseTool(userID, toolName)
+}
+
 // ConnectBot opens (or reconnects) a live discordgo gateway session for botID.
 func (m *Manager) ConnectBot(botID string) error {
 	rt, ok := m.bots.Get(botID)

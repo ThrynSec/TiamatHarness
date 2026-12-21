@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -250,11 +251,15 @@ func buildSandboxEnv(pyDir, absWorkDir string) *uint16 {
 }
 
 // runPythonSandboxed executes Python inside a kernel-enforced Windows sandbox:
-//  1. Primary: per-bot Windows AppContainer (zero network, zero profile access, per-bot SID)
+//  1. Primary: per-bot Windows AppContainer (zero network, zero profile/system-user access, per-bot SID)
 //     when Python's install directory is readable by AppContainer.
 //  2. Fallback (for system-owned C:\Python3xx installs lacking ALL APPLICATION PACKAGES):
 //     Windows Restricted Token with CurrentUserSID & Administrators disabled + Low Integrity Level
 //     + ephemeral LogonSID ACL strictly on workDir (revoked immediately on exit).
+//     Policy note (F-02): In the Restricted Token fallback, the entire user profile (~/.tiamat,
+//     config.yaml, tiamat.db, other bots' files & workspaces) is kernel-denied for both read and write,
+//     and Low Integrity Level denies all writes outside workDir; read-only BUILTIN\Users system/public
+//     paths remain readable so Python can load its runtime DLLs and stdlib.
 func (h *Harness) runPythonSandboxed(ctx context.Context, botID, workDir, pyBin, code string) (string, error) {
 	pyPath, err := filepath.Abs(pyBin)
 	if err != nil {
@@ -286,10 +291,12 @@ func (h *Harness) runPythonSandboxed(ctx context.Context, botID, workDir, pyBin,
 		pyReadableInAC := hasAllAppPackagesRead(pyDir) ||
 			grantDirectoryACL(pyDir, sid, windows.FILE_GENERIC_READ|windows.FILE_GENERIC_EXECUTE) == nil
 		if pyReadableInAC {
+			log.Printf("[sandbox] run_python bot=%s mode=appcontainer", botID)
 			return runInAppContainer(ctx, sid, absWorkDir, pyPath, pyDir, code)
 		}
 	}
 
+	log.Printf("[sandbox] run_python bot=%s mode=restricted_token_low_il", botID)
 	return runInRestrictedToken(ctx, absWorkDir, pyPath, pyDir, code)
 }
 

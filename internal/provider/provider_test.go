@@ -151,6 +151,17 @@ func TestAnthropicClientStreamChat(t *testing.T) {
 
 func TestMistralArrayDeltaContent(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var reqBody struct {
+			Messages []map[string]any `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&reqBody)
+		for i, m := range reqBody.Messages {
+			if m["role"] != "tool" {
+				if _, hasName := m["name"]; hasName {
+					t.Errorf("message %d (role=%v) must not include 'name' field for Mistral compatibility", i, m["role"])
+				}
+			}
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher, _ := w.(http.Flusher)
 		chunks := []string{
@@ -168,8 +179,12 @@ func TestMistralArrayDeltaContent(t *testing.T) {
 
 	client := NewOpenAIClient(srv.URL, "mistral-key", nil)
 	ch, err := client.StreamChat(context.Background(), ChatRequest{
-		Model:    "magistral-medium-latest",
-		Messages: []Message{{Role: "user", Content: "Hi"}},
+		Model: "magistral-medium-latest",
+		Messages: []Message{
+			{Role: "user", Name: "alice", Content: "Hi"},
+			{Role: "assistant", Name: "darky", Content: "Hello"},
+			{Role: "user", Name: "alice", Content: "Follow up"},
+		},
 	})
 	if err != nil {
 		t.Fatalf("StreamChat failed: %v", err)

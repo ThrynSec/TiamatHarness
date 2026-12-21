@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { GitBranch, Globe, Lock, MessageCircle, Save, Trash2, Users, X } from 'lucide-react';
+import { CheckSquare, GitBranch, Globe, Lock, MessageCircle, Plug, Save, Square, Trash2, Users, X } from 'lucide-react';
 import { api } from '../api';
-import type { AvatarEyes, AvatarHead, AvatarPalette, AvatarState, BotSnapshot, ProviderConfig, User } from '../types';
+import type { AvatarEyes, AvatarHead, AvatarPalette, AvatarState, BotSnapshot, MCPServerStatus, ProviderConfig, User } from '../types';
 import { EYE_SHAPES, HEAD_SHAPES, PALETTE_HEX, ProceduralAvatar } from './ProceduralAvatar';
 import { SwarmModelsChecklist } from './SwarmModelsChecklist';
 
@@ -68,12 +68,18 @@ export const BotStudioDrawer: React.FC<BotStudioDrawerProps> = ({
   const [savedNotice, setSavedNotice] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [allUsers, setAllUsers] = useState<User[]>([]);
+  const [mcpServers, setMcpServers] = useState<MCPServerStatus[]>([]);
+  const [mcpBusy, setMcpBusy] = useState(false);
 
   useEffect(() => {
     if (!bot) return;
     api
       .listUsers()
       .then((res) => setAllUsers(res.users ?? []))
+      .catch(() => {});
+    api
+      .listMCPServers()
+      .then((res) => setMcpServers(res.servers ?? []))
       .catch(() => {});
   }, [bot?.id]);
 
@@ -393,6 +399,83 @@ export const BotStudioDrawer: React.FC<BotStudioDrawerProps> = ({
                   onUpdated(updated);
                 }}
               />
+            </div>
+
+            {/* Per-Bot MCP Servers Access (MCP by MCP) */}
+            <div className="pt-2 border-t border-[var(--border)] space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--ink-muted)]">
+                  <Plug className="h-3.5 w-3.5" /> MCP Servers
+                </div>
+                <span className="text-[10px] text-[var(--ink-muted)]">
+                  {(bot.config.mcp_allowlist ?? []).length} enabled
+                </span>
+              </div>
+              {mcpServers.length === 0 ? (
+                <p className="text-[11px] text-[var(--ink-muted)]">
+                  No MCP servers connected yet. Add them in Settings → MCP Servers.
+                </p>
+              ) : (
+                <div className="space-y-1">
+                  {mcpServers.map((srv) => {
+                    const current = bot.config.mcp_allowlist ?? [];
+                    const hasWildcard = current.includes('*');
+                    const checked = hasWildcard || current.includes(srv.name);
+                    return (
+                      <button
+                        key={srv.name}
+                        type="button"
+                        disabled={mcpBusy}
+                        onClick={async () => {
+                          setMcpBusy(true);
+                          try {
+                            let next: string[];
+                            if (checked) {
+                              if (hasWildcard) {
+                                // Expand wildcard to all other servers except this one
+                                next = mcpServers.map((s) => s.name).filter((n) => n !== srv.name);
+                              } else {
+                                next = current.filter(
+                                  (x) => x !== srv.name && !x.startsWith(`${srv.name}__`)
+                                );
+                              }
+                            } else {
+                              next = [...current, srv.name];
+                            }
+                            const updated = await api.updateBotMCPAllowlist(bot.id, next);
+                            if (updated && updated.config) onUpdated(updated);
+                          } finally {
+                            setMcpBusy(false);
+                          }
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer disabled:opacity-50 ${
+                          checked
+                            ? 'border-[var(--ink)]/30 bg-[var(--surface)] text-[var(--ink)] font-medium'
+                            : 'border-[var(--border)] text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)]/60 hover:text-[var(--ink)]'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          {checked ? (
+                            <CheckSquare className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                          ) : (
+                            <Square className="h-3.5 w-3.5 shrink-0 opacity-50" />
+                          )}
+                          <span className="truncate font-mono text-[11px]">{srv.name}</span>
+                        </div>
+                        <span
+                          className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9px] font-medium ${
+                            srv.status === 'connected'
+                              ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                              : 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                          }`}
+                        >
+                          {srv.status === 'connected' ? `${srv.tool_count} tools` : srv.status}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
 

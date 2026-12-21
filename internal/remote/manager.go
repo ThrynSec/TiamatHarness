@@ -23,6 +23,7 @@ const sessionCookieName = "tiamat_session"
 // Plaintext passwords are never stored — only the authenticated session cookie token.
 type Server struct {
 	ID            string `json:"id"`
+	OwnerID       string `json:"owner_id,omitempty"`
 	Name          string `json:"name"`
 	BaseURL       string `json:"base_url"`
 	Username      string `json:"username"`
@@ -35,6 +36,7 @@ type Server struct {
 // PublicServer is the safe view returned to the frontend (omits SessionCookie).
 type PublicServer struct {
 	ID            string `json:"id"`
+	OwnerID       string `json:"owner_id,omitempty"`
 	Name          string `json:"name"`
 	BaseURL       string `json:"base_url"`
 	Username      string `json:"username"`
@@ -43,9 +45,17 @@ type PublicServer struct {
 	LastCheckedAt string `json:"last_checked_at,omitempty"`
 }
 
+func (s Server) effectiveOwner() string {
+	if strings.TrimSpace(s.OwnerID) == "" {
+		return "superadmin"
+	}
+	return s.OwnerID
+}
+
 func (s Server) Public() PublicServer {
 	return PublicServer{
 		ID:            s.ID,
+		OwnerID:       s.effectiveOwner(),
 		Name:          s.Name,
 		BaseURL:       s.BaseURL,
 		Username:      s.Username,
@@ -203,8 +213,8 @@ func (m *Manager) authenticate(ctx context.Context, baseURL, username, password 
 	return cookieVal, nil
 }
 
-// Connect authenticates against a remote Tiamat server and saves the connection.
-func (m *Manager) Connect(ctx context.Context, name, rawURL, username, password string) (PublicServer, error) {
+// Connect authenticates against a remote Tiamat server and saves the connection scoped to ownerID.
+func (m *Manager) Connect(ctx context.Context, ownerID, name, rawURL, username, password string) (PublicServer, error) {
 	baseURL, err := normalizeBaseURL(rawURL)
 	if err != nil {
 		return PublicServer{}, err
@@ -212,6 +222,9 @@ func (m *Manager) Connect(ctx context.Context, name, rawURL, username, password 
 	username = strings.TrimSpace(username)
 	if username == "" || password == "" {
 		return PublicServer{}, fmt.Errorf("username and password are required")
+	}
+	if strings.TrimSpace(ownerID) == "" {
+		ownerID = "superadmin"
 	}
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -229,6 +242,7 @@ func (m *Manager) Connect(ctx context.Context, name, rawURL, username, password 
 
 	srv := Server{
 		ID:            uuid.NewString(),
+		OwnerID:       ownerID,
 		Name:          name,
 		BaseURL:       baseURL,
 		Username:      username,
@@ -308,6 +322,33 @@ func (m *Manager) List() []PublicServer {
 		}
 	}
 	return out
+}
+
+// ListForOwner returns only remote servers owned by ownerID (F-03 per-user isolation).
+func (m *Manager) ListForOwner(ownerID string) []PublicServer {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]PublicServer, 0, len(m.order))
+	for _, id := range m.order {
+		if s, ok := m.servers[id]; ok && s.effectiveOwner() == ownerID {
+			out = append(out, s.Public())
+		}
+	}
+	return out
+}
+
+// CanAccess returns true strictly when remoteID exists and is owned by userID (F-03).
+func (m *Manager) CanAccess(remoteID, userID string) bool {
+	if userID == "" {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	s, ok := m.servers[remoteID]
+	if !ok {
+		return false
+	}
+	return s.effectiveOwner() == userID
 }
 
 // Get returns a remote server by ID.
