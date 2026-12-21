@@ -49,7 +49,7 @@ var (
 )
 
 const (
-	appVersion    = "0.7.2"
+	appVersion    = "0.7.3"
 	uninstallKey  = `Software\Microsoft\Windows\CurrentVersion\Uninstall\TiamatHarness`
 	imageIcon     = 1
 	lrDefault     = 0x00000040

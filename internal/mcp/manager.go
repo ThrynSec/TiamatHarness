@@ -330,7 +330,7 @@ func (m *Manager) initializeAndDiscover(ctx context.Context, ms *managedServer) 
 	initReq.Params.ProtocolVersion = mcptypes.LATEST_PROTOCOL_VERSION
 	initReq.Params.ClientInfo = mcptypes.Implementation{
 		Name:    "tiamat-harness",
-		Version: "0.7.2",
+		Version: "0.7.3",
 	}
 	if _, err := ms.client.Initialize(initCtx, initReq); err != nil {
 		return fmt.Errorf("initialize mcp server %q: %w", ms.name, err)
