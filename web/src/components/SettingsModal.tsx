@@ -1067,7 +1067,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 favorites={favoriteModels}
                 onChange={(prov, mod) => handleDefaultModelChange(`${prov}::${mod}`)}
                 onToggleFavorite={(key) => onToggleFavoriteModel?.(key)}
-                direction="up"
+                direction="down"
                 placeholder="Select a default model…"
                 buttonClassName="inline-flex min-w-[220px] max-w-[300px] items-center justify-between gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] hover:border-[var(--ink)]/30 transition-colors cursor-pointer"
               />
