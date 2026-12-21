@@ -28,8 +28,10 @@ type DefaultsConfig struct {
 	Theme             string `yaml:"theme" json:"theme"`
 	AdminSeeAll       bool   `yaml:"admin_see_all,omitempty" json:"admin_see_all"`
 	ExecutionMode      string   `yaml:"execution_mode,omitempty" json:"execution_mode"` // "prompt_each" | "external_only" | "yolo" | "team_lead"
+	ToolLimitEnabled   bool     `yaml:"tool_limit_enabled,omitempty" json:"tool_limit_enabled"`
 	MaxToolIterations  int      `yaml:"max_tool_iterations,omitempty" json:"max_tool_iterations"`
 	SwarmAllowedModels []string `yaml:"swarm_allowed_models,omitempty" json:"swarm_allowed_models,omitempty"` // ["provider/model", ...]
+	FavoriteModels     []string `yaml:"favorite_models,omitempty" json:"favorite_models,omitempty"`           // ["provider::model", ...]
 }
 
 type ProviderConfig struct {

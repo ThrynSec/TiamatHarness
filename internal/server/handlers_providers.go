@@ -188,8 +188,10 @@ func (s *Server) handleUpdateDefaults(w http.ResponseWriter, r *http.Request) {
 		Theme              string    `json:"theme"`
 		AdminSeeAll        *bool     `json:"admin_see_all"`
 		ExecutionMode      string    `json:"execution_mode"`
+		ToolLimitEnabled   *bool     `json:"tool_limit_enabled"`
 		MaxToolIterations  *int      `json:"max_tool_iterations"`
 		SwarmAllowedModels *[]string `json:"swarm_allowed_models"`
+		FavoriteModels     *[]string `json:"favorite_models"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
@@ -224,6 +226,9 @@ func (s *Server) handleUpdateDefaults(w http.ResponseWriter, r *http.Request) {
 	case mcp.ExecModePromptEach, mcp.ExecModeExternalOnly, mcp.ExecModeYOLO, mcp.ExecModeTeamLead:
 		s.cfg.Defaults.ExecutionMode = body.ExecutionMode
 	}
+	if body.ToolLimitEnabled != nil {
+		s.cfg.Defaults.ToolLimitEnabled = *body.ToolLimitEnabled
+	}
 	if body.MaxToolIterations != nil {
 		v := *body.MaxToolIterations
 		if v < 1 {
@@ -246,6 +251,19 @@ func (s *Server) handleUpdateDefaults(w http.ResponseWriter, r *http.Request) {
 			clean = append(clean, m)
 		}
 		s.cfg.Defaults.SwarmAllowedModels = clean
+	}
+	if body.FavoriteModels != nil {
+		seen := make(map[string]bool)
+		var clean []string
+		for _, raw := range *body.FavoriteModels {
+			m := strings.TrimSpace(raw)
+			if m == "" || seen[m] {
+				continue
+			}
+			seen[m] = true
+			clean = append(clean, m)
+		}
+		s.cfg.Defaults.FavoriteModels = clean
 	}
 	if err := config.Save(s.cfg); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

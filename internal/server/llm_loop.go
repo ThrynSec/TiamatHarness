@@ -118,13 +118,15 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 		return
 	}
 
+	limitEnabled := s.cfg.Defaults.ToolLimitEnabled
 	maxToolIterations := s.cfg.Defaults.MaxToolIterations
 	if maxToolIterations <= 0 {
 		maxToolIterations = 30
 	}
-	// Run up to maxToolIterations tool rounds, plus one final tool-free wrap-up turn if the limit is hit.
-	for iter := 0; iter <= maxToolIterations; iter++ {
-		isWrapUp := iter == maxToolIterations
+	// When tool limit is deactivated (default), run until the agent finishes or the user stops it.
+	// When enabled, run up to maxToolIterations tool rounds plus one final tool-free wrap-up turn.
+	for iter := 0; !limitEnabled || iter <= maxToolIterations; iter++ {
+		isWrapUp := limitEnabled && iter == maxToolIterations
 		history, err := s.store.ListMessages(ctx, sess.ID)
 		if err != nil {
 			emitAvatar("error")

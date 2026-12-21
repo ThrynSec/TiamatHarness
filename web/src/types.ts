@@ -191,8 +191,10 @@ export interface AppDefaults {
   theme: string;
   admin_see_all?: boolean;
   execution_mode?: ExecutionMode;
+  tool_limit_enabled?: boolean;
   max_tool_iterations?: number;
   swarm_allowed_models?: string[];
+  favorite_models?: string[];
 }
 
 export interface TeamConfig {

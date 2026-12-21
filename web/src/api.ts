@@ -51,8 +51,10 @@ export const api = {
     theme?: string;
     admin_see_all?: boolean;
     execution_mode?: ExecutionMode;
+    tool_limit_enabled?: boolean;
     max_tool_iterations?: number;
     swarm_allowed_models?: string[];
+    favorite_models?: string[];
   }) =>
     req<{ defaults: AppDefaults }>('/api/config/defaults', {
       method: 'PUT',

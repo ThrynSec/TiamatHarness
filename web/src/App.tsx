@@ -49,6 +49,7 @@ import { WorkspaceFilePane } from './components/WorkspaceFilePane';
 import { DesktopTitleBar } from './components/DesktopTitleBar';
 import { CreateBotModal } from './components/CreateBotModal';
 import { AppSidebar, type SidebarTab } from './components/AppSidebar';
+import { ModelSelector } from './components/ModelSelector';
 import { useSessionStream } from './hooks/useSessionStream';
 import {
   ELEMENTAL_FLOORS,
@@ -118,6 +119,19 @@ export default function App() {
   const [input, setInput] = useState('');
   const [selectedProvider, setSelectedProvider] = useState('');
   const [selectedModel, setSelectedModel] = useState('');
+  const [favoriteModels, setFavoriteModels] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('tiamat_favorite_models');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed.filter((x): x is string => typeof x === 'string');
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return [];
+  });
+  const favoritesSyncedRef = useRef(false);
   const [effortLevel, setEffortLevel] = useState<string>(() => {
     try {
       return localStorage.getItem('tiamat_effort') || '';
@@ -134,6 +148,8 @@ export default function App() {
 
   const [swarmWindowOpen, setSwarmWindowOpen] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const chatScrollRef = useRef<HTMLDivElement>(null);
+  const shouldAutoScrollRef = useRef(true);
   const isDesktop = typeof window !== 'undefined' && Boolean(window.__tiamatDesktop);
 
   useEffect(() => {
@@ -279,6 +295,38 @@ export default function App() {
     }
   }, [providersQuery.data?.defaults?.theme]);
 
+  // Sync saved favorite models from backend config.yaml on initial load
+  useEffect(() => {
+    if (favoritesSyncedRef.current || !providersQuery.data?.defaults) return;
+    favoritesSyncedRef.current = true;
+    const saved = providersQuery.data.defaults.favorite_models;
+    if (Array.isArray(saved) && saved.length > 0) {
+      setFavoriteModels(saved);
+      try {
+        localStorage.setItem('tiamat_favorite_models', JSON.stringify(saved));
+      } catch {
+        // ignore
+      }
+    }
+  }, [providersQuery.data?.defaults]);
+
+  const handleToggleFavoriteModel = useCallback(
+    (key: string) => {
+      setFavoriteModels((prev) => {
+        const exists = prev.includes(key);
+        const next = exists ? prev.filter((x) => x !== key) : [key, ...prev];
+        try {
+          localStorage.setItem('tiamat_favorite_models', JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        api.updateDefaults({ favorite_models: next }).catch(() => {});
+        return next;
+      });
+    },
+    []
+  );
+
   const handleToggleTheme = () => {
     setDark((prev) => {
       const next = !prev;
@@ -379,7 +427,24 @@ export default function App() {
   );
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    shouldAutoScrollRef.current = true;
+  }, [activeSessionId]);
+
+  const handleChatScroll = useCallback(() => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    shouldAutoScrollRef.current = distanceFromBottom < 80;
+  }, []);
+
+  useEffect(() => {
+    if (!shouldAutoScrollRef.current) return;
+    const el = chatScrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    } else {
+      bottomRef.current?.scrollIntoView({ behavior: 'auto' });
+    }
   }, [activeSessionQuery.data?.messages, liveSegments, pendingApprovals]);
   const handleStartNewSession = async (botId?: string, remoteId?: string) => {
     const targetBot = botId ?? selectedBotId;
@@ -526,6 +591,7 @@ export default function App() {
     setInput('');
     setStreamError('');
     setLiveSegments([]);
+    shouldAutoScrollRef.current = true;
     setIsStreaming(true);
     try {
       await api.sendMessage(
@@ -571,6 +637,7 @@ export default function App() {
     }
     setStreamError('');
     setLiveSegments([]);
+    shouldAutoScrollRef.current = true;
     setIsStreaming(true);
     try {
       await api.regenerateSessionTurn(
@@ -912,7 +979,16 @@ export default function App() {
           </header>
 
           {/* Editorial Reading Column */}
-          <div className="flex-1 overflow-y-auto px-4 py-8">
+          <div
+            ref={chatScrollRef}
+            onScroll={handleChatScroll}
+            onWheel={(e) => {
+              if (e.deltaY < 0) {
+                shouldAutoScrollRef.current = false;
+              }
+            }}
+            className="flex-1 overflow-y-auto px-4 py-8"
+          >
             <div className="mx-auto max-w-3xl space-y-6">
               {messages.length === 0 && !isStreaming && (
                 <div className="py-20 text-center space-y-4">
@@ -1257,21 +1333,17 @@ export default function App() {
                     <option value="high">Effort: High</option>
                   </select>
                   {modelOptions.length > 0 ? (
-                    <select
+                    <ModelSelector
+                      options={modelOptions}
                       value={`${selectedProvider}::${selectedModel}`}
-                      onChange={(e) => {
-                        const [p, m] = e.target.value.split('::');
+                      favorites={favoriteModels}
+                      onChange={(p, m) => {
                         setSelectedProvider(p);
                         setSelectedModel(m);
                       }}
-                      className="max-w-[260px] truncate rounded-full border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink)] focus:outline-none"
-                    >
-                      {modelOptions.map((o) => (
-                        <option key={`${o.provider}::${o.model}`} value={`${o.provider}::${o.model}`}>
-                          {o.label}
-                        </option>
-                      ))}
-                    </select>
+                      onToggleFavorite={handleToggleFavoriteModel}
+                      direction="up"
+                    />
                   ) : (
                     <button
                       type="button"
@@ -1507,6 +1579,8 @@ export default function App() {
         open={settingsOpen}
         providers={providers}
         defaults={defaults}
+        favoriteModels={favoriteModels}
+        onToggleFavoriteModel={handleToggleFavoriteModel}
         currentUser={currentUser}
         onClose={() => setSettingsOpen(false)}
         onChanged={() => {

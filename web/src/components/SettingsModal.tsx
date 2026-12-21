@@ -3,11 +3,14 @@ import { CheckCircle2, GitBranch, Globe, KeyRound, Loader2, Plug, RefreshCw, Shi
 import { api } from '../api';
 import type { AppDefaults, ExecutionMode, MCPServerStatus, ProviderConfig, RemoteServer, User } from '../types';
 import { SwarmModelsChecklist } from './SwarmModelsChecklist';
+import { ModelSelector } from './ModelSelector';
 
 interface SettingsModalProps {
   open: boolean;
   providers: ProviderConfig[];
   defaults: AppDefaults;
+  favoriteModels?: string[];
+  onToggleFavoriteModel?: (key: string) => void;
   currentUser?: User | null;
   onClose: () => void;
   onChanged: () => void;
@@ -17,6 +20,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   providers,
   defaults,
+  favoriteModels = [],
+  onToggleFavoriteModel,
   currentUser,
   onClose,
   onChanged,
@@ -955,18 +960,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div className="flex items-center gap-2">
             <span className="text-xs font-medium text-[var(--ink-muted)]">Default Model</span>
             {configuredModels.length > 0 ? (
-              <select
+              <ModelSelector
+                options={configuredModels}
                 value={defaults.provider && defaults.model ? `${defaults.provider}::${defaults.model}` : ''}
-                onChange={(e) => handleDefaultModelChange(e.target.value)}
-                className="min-w-[220px] rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] focus:outline-none"
-              >
-                {!defaults.provider && <option value="">Select a default model…</option>}
-                {configuredModels.map((m) => (
-                  <option key={`${m.provider}::${m.model}`} value={`${m.provider}::${m.model}`}>
-                    {m.label}
-                  </option>
-                ))}
-              </select>
+                favorites={favoriteModels}
+                onChange={(prov, mod) => handleDefaultModelChange(`${prov}::${mod}`)}
+                onToggleFavorite={(key) => onToggleFavoriteModel?.(key)}
+                direction="up"
+                placeholder="Select a default model…"
+                buttonClassName="inline-flex min-w-[220px] max-w-[300px] items-center justify-between gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] hover:border-[var(--ink)]/30 transition-colors cursor-pointer"
+              />
             ) : (
               <span className="text-xs text-[var(--ink-muted)]">No models detected yet</span>
             )}
@@ -990,24 +993,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
-            <span className="text-xs font-medium text-[var(--ink-muted)]" title="Maximum sequential tool rounds per turn (1–200)">
-              Max Tool Iterations
-            </span>
-            <input
-              type="number"
-              min={1}
-              max={200}
-              defaultValue={defaults.max_tool_iterations ?? 30}
-              key={defaults.max_tool_iterations ?? 30}
-              onBlur={async (e) => {
-                const v = Math.max(1, Math.min(200, Number(e.target.value) || 30));
-                if (v !== (defaults.max_tool_iterations ?? 30)) {
-                  await api.updateDefaults({ max_tool_iterations: v });
+            <label
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--ink-muted)] cursor-pointer select-none"
+              title="Limit maximum sequential tool rounds per turn (off by default)"
+            >
+              <input
+                type="checkbox"
+                checked={Boolean(defaults.tool_limit_enabled)}
+                onChange={async (e) => {
+                  await api.updateDefaults({ tool_limit_enabled: e.target.checked });
                   onChanged();
-                }
-              }}
-              className="w-20 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink)] focus:outline-none"
-            />
+                }}
+              />
+              <span>Tool Limit</span>
+            </label>
+            {defaults.tool_limit_enabled ? (
+              <input
+                type="number"
+                min={1}
+                max={200}
+                defaultValue={defaults.max_tool_iterations ?? 30}
+                key={defaults.max_tool_iterations ?? 30}
+                onBlur={async (e) => {
+                  const v = Math.max(1, Math.min(200, Number(e.target.value) || 30));
+                  if (v !== (defaults.max_tool_iterations ?? 30)) {
+                    await api.updateDefaults({ max_tool_iterations: v });
+                    onChanged();
+                  }
+                }}
+                className="w-20 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink)] focus:outline-none"
+              />
+            ) : (
+              <span className="rounded-lg bg-[var(--surface-subtle)] px-2 py-1 text-[11px] text-[var(--ink-muted)]">
+                Off
+              </span>
+            )}
           </div>
         </div>
 
