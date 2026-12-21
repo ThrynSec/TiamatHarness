@@ -113,12 +113,12 @@ func (s *Server) handleUpdateBotSwarmModels(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	snap, err := s.bots.UpdateFile(id, "bot.yaml", string(yamlBytes))
+	updatedRT, err := s.bots.UpdateFile(id, "bot.yaml", string(yamlBytes))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, snap)
+	writeJSON(w, http.StatusOK, updatedRT.Snapshot())
 }
 
 func (s *Server) handleOpenBotMetaSession(w http.ResponseWriter, r *http.Request) {

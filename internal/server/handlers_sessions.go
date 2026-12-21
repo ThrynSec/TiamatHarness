@@ -171,10 +171,35 @@ func (s *Server) handlePickFolder(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotImplemented, "native folder picker is currently supported on Windows")
 		return
 	}
-	ps := `Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = 'Select Workspace Folder for Session'; $f.ShowNewFolderButton = $true; if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $f.SelectedPath }`
-	cmd := exec.CommandContext(r.Context(), "powershell.exe", "-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", ps)
+	// Use a hidden TopMost owner Form so FolderBrowserDialog always opens in front of the
+	// frameless desktop window and disposes cleanly on Cancel (never hanging behind the app).
+	ps := strings.Join([]string{
+		`Add-Type -AssemblyName System.Windows.Forms`,
+		`$owner = New-Object System.Windows.Forms.Form`,
+		`$owner.TopMost = $true`,
+		`$owner.ShowInTaskbar = $false`,
+		`$owner.WindowState = [System.Windows.Forms.FormWindowState]::Minimized`,
+		`$f = New-Object System.Windows.Forms.FolderBrowserDialog`,
+		`$f.Description = 'Select Workspace Folder for Session'`,
+		`$f.ShowNewFolderButton = $true`,
+		`try {`,
+		`  $res = $f.ShowDialog($owner)`,
+		`  if ($res -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($f.SelectedPath) }`,
+		`} finally {`,
+		`  $f.Dispose()`,
+		`  $owner.Dispose()`,
+		`}`,
+	}, "; ")
+	pickCtx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(pickCtx, "powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-WindowStyle", "Hidden", "-Command", ps)
 	out, err := cmd.Output()
 	if err != nil {
+		// Treat user cancel / context cancel gracefully instead of leaving the UI stuck.
+		if pickCtx.Err() != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"path": "", "canceled": true})
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "folder dialog failed: "+err.Error())
 		return
 	}

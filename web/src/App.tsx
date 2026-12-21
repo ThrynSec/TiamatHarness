@@ -426,7 +426,7 @@ export default function App() {
       if (res.canceled || !res.path) return;
       if (activeSessionId) {
         await api.updateSessionWorkspace(activeSessionId, res.path);
-        await qc.invalidateQueries({ queryKey: ['session', activeSessionId] });
+        await qc.invalidateQueries({ queryKey: ['session', activeRemoteId, activeSessionId] });
       } else {
         setPendingWorkspaceDir(res.path);
       }
@@ -441,7 +441,7 @@ export default function App() {
     e.stopPropagation();
     if (activeSessionId) {
       await api.updateSessionWorkspace(activeSessionId, '');
-      await qc.invalidateQueries({ queryKey: ['session', activeSessionId] });
+      await qc.invalidateQueries({ queryKey: ['session', activeRemoteId, activeSessionId] });
     } else {
       setPendingWorkspaceDir('');
     }

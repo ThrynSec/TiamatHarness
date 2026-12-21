@@ -148,3 +148,45 @@ func TestAnthropicClientStreamChat(t *testing.T) {
 		t.Fatalf("unexpected usage: %+v", usage)
 	}
 }
+
+func TestMistralArrayDeltaContent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		chunks := []string{
+			`data: {"choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"Step 1. "}]}]}}]}`,
+			`data: {"choices":[{"delta":{"content":[{"type":"text","text":"Bonjour "}]}}]}`,
+			`data: {"choices":[{"delta":{"content":[{"type":"text","text":"Mistral!"}]},"finish_reason":"stop"}]}`,
+			`data: [DONE]`,
+		}
+		for _, c := range chunks {
+			fmt.Fprintf(w, "%s\n\n", c)
+			flusher.Flush()
+		}
+	}))
+	defer srv.Close()
+
+	client := NewOpenAIClient(srv.URL, "mistral-key", nil)
+	ch, err := client.StreamChat(context.Background(), ChatRequest{
+		Model:    "magistral-medium-latest",
+		Messages: []Message{{Role: "user", Content: "Hi"}},
+	})
+	if err != nil {
+		t.Fatalf("StreamChat failed: %v", err)
+	}
+
+	var content, reasoning string
+	for c := range ch {
+		if c.Err != nil {
+			t.Fatalf("unexpected stream error: %v", c.Err)
+		}
+		content += c.ContentDelta
+		reasoning += c.ReasoningDelta
+	}
+	if reasoning != "Step 1. " {
+		t.Fatalf("expected reasoning 'Step 1. ', got %q", reasoning)
+	}
+	if content != "Bonjour Mistral!" {
+		t.Fatalf("expected content 'Bonjour Mistral!', got %q", content)
+	}
+}

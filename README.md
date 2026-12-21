@@ -4,7 +4,7 @@
 
 <h1 align="center">Tiamat Harness</h1>
 
-<p align="center"><img src="https://img.shields.io/badge/version-0.5.0-B85D5D?style=flat-square" alt="Version 0.5.0" /> <img src="https://img.shields.io/badge/license-GPL--3.0-1C1B19?style=flat-square&logo=gnu&logoColor=white" alt="GPL-3.0 License" /> <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-7E96B0?style=flat-square" alt="Platform Windows | Linux" /> <img src="https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go" /> <img src="https://img.shields.io/badge/MCP-Native-8FA895?style=flat-square" alt="MCP Native" /></p>
+<p align="center"><img src="https://img.shields.io/badge/version-0.5.1-B85D5D?style=flat-square" alt="Version 0.5.1" /> <img src="https://img.shields.io/badge/license-GPL--3.0-1C1B19?style=flat-square&logo=gnu&logoColor=white" alt="GPL-3.0 License" /> <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-7E96B0?style=flat-square" alt="Platform Windows | Linux" /> <img src="https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go" /> <img src="https://img.shields.io/badge/MCP-Native-8FA895?style=flat-square" alt="MCP Native" /></p>
 
 <p align="center">
   <strong>A local-first desktop app and self-hostable home for persistent AI agents that remember you, collaborate in teams, and work safely on your machine.</strong>

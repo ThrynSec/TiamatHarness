@@ -77,7 +77,7 @@ type openAIToolCall struct {
 type openAIStreamResponse struct {
 	Choices []struct {
 		Delta struct {
-			Content          string           `json:"content"`
+			Content          json.RawMessage  `json:"content"`
 			ReasoningContent string           `json:"reasoning_content"`
 			Reasoning        string           `json:"reasoning"`
 			ToolCalls        []openAIToolCall `json:"tool_calls"`
@@ -91,6 +91,65 @@ type openAIStreamResponse struct {
 			CachedTokens int `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
 	} `json:"usage"`
+}
+
+// extractOpenAIDeltaContent handles both plain string delta.content (OpenAI, Qwen, etc.)
+// and structured array delta.content (Mistral Magistral / multimodal content blocks).
+func extractOpenAIDeltaContent(raw json.RawMessage) (content string, reasoning string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
+			return s, ""
+		}
+		return "", ""
+	}
+	if trimmed[0] != '[' {
+		return "", ""
+	}
+	var blocks []struct {
+		Type     string          `json:"type"`
+		Text     string          `json:"text"`
+		Thinking json.RawMessage `json:"thinking"`
+	}
+	if err := json.Unmarshal(trimmed, &blocks); err != nil {
+		return "", ""
+	}
+	var cBuf, rBuf strings.Builder
+	for _, b := range blocks {
+		switch b.Type {
+		case "thinking", "reasoning":
+			if b.Text != "" {
+				rBuf.WriteString(b.Text)
+			}
+			t := bytes.TrimSpace(b.Thinking)
+			if len(t) > 0 && !bytes.Equal(t, []byte("null")) {
+				if t[0] == '"' {
+					var s string
+					if json.Unmarshal(t, &s) == nil {
+						rBuf.WriteString(s)
+					}
+				} else if t[0] == '[' {
+					var inner []struct {
+						Text string `json:"text"`
+					}
+					if json.Unmarshal(t, &inner) == nil {
+						for _, part := range inner {
+							rBuf.WriteString(part.Text)
+						}
+					}
+				}
+			}
+		default:
+			if b.Text != "" {
+				cBuf.WriteString(b.Text)
+			}
+		}
+	}
+	return cBuf.String(), rBuf.String()
 }
 
 func (c *OpenAIClient) StreamChat(ctx context.Context, req ChatRequest) (<-chan StreamChunk, error) {
@@ -235,13 +294,17 @@ func (c *OpenAIClient) StreamChat(ctx context.Context, req ChatRequest) (<-chan 
 			}
 
 			for _, choice := range evt.Choices {
+				contentDelta, contentReasoning := extractOpenAIDeltaContent(choice.Delta.Content)
 				reasoning := choice.Delta.ReasoningContent
 				if reasoning == "" {
 					reasoning = choice.Delta.Reasoning
 				}
-				if reasoning != "" || choice.Delta.Content != "" {
+				if contentReasoning != "" {
+					reasoning += contentReasoning
+				}
+				if reasoning != "" || contentDelta != "" {
 					ch <- StreamChunk{
-						ContentDelta:   choice.Delta.Content,
+						ContentDelta:   contentDelta,
 						ReasoningDelta: reasoning,
 					}
 				}
