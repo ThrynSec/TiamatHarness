@@ -25,20 +25,59 @@ export const api = {
       body: JSON.stringify({ username, password }),
     }),
   logout: () => req<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
-  listUsers: () => req<{ users: User[] }>('/api/users'),
+  listUsers: () =>
+    req<{ users: User[]; mcp_permissions?: Record<string, Record<string, boolean>> }>('/api/users'),
   createUser: (body: { username: string; password: string; role: 'user' | 'admin' }) =>
     req<User>('/api/users', { method: 'POST', body: JSON.stringify(body) }),
   deleteUser: (id: string) =>
     req<void>(`/api/users/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getUserMCPPermissions: (userId: string) =>
+    req<{ user_id: string; permissions: Record<string, boolean> }>(
+      `/api/users/${encodeURIComponent(userId)}/mcp`
+    ),
+  updateUserMCPPermissions: (userId: string, permissions: Record<string, boolean>) =>
+    req<{ user_id: string; permissions: Record<string, boolean> }>(
+      `/api/users/${encodeURIComponent(userId)}/mcp`,
+      { method: 'PUT', body: JSON.stringify({ permissions }) }
+    ),
+  getMyFavorites: () => req<{ favorite_models: string[] }>('/api/me/favorites'),
+  updateMyFavorites: (favoriteModels: string[]) =>
+    req<{ favorite_models: string[] }>('/api/me/favorites', {
+      method: 'PUT',
+      body: JSON.stringify({ favorite_models: favoriteModels }),
+    }),
   getProviders: (remoteId?: string) =>
-    req<{ providers: ProviderConfig[]; defaults: AppDefaults }>(`${apiBase(remoteId)}/providers`),
+    req<{ providers: ProviderConfig[]; defaults: AppDefaults; pricing_updated_at?: string }>(`${apiBase(remoteId)}/providers`),
   updateProvider: (
     name: string,
-    body: { api_key?: string; base_url?: string; clear_key?: boolean; enabled?: boolean }
+    body: { api_key?: string; base_url?: string; protocol?: 'openai' | 'anthropic'; clear_key?: boolean; enabled?: boolean }
   ) =>
     req<{ provider: ProviderConfig; defaults: AppDefaults }>(
       `/api/providers/${encodeURIComponent(name)}`,
       { method: 'PUT', body: JSON.stringify(body) }
+    ),
+  updateProviderModelPricing: (
+    name: string,
+    body: {
+      model_id: string;
+      input_cost_per_1m: number;
+      output_cost_per_1m: number;
+      cached_input_cost_per_1m: number;
+    }
+  ) =>
+    req<{ provider: ProviderConfig }>(
+      `/api/providers/${encodeURIComponent(name)}/pricing`,
+      { method: 'PUT', body: JSON.stringify(body) }
+    ),
+  syncLivePricing: () =>
+    req<{ updated: number; pricing_updated_at?: string; providers: ProviderConfig[] }>(
+      '/api/pricing/sync',
+      { method: 'POST' }
+    ),
+  resetPricing: () =>
+    req<{ pricing_updated_at?: string; providers: ProviderConfig[] }>(
+      '/api/pricing/reset',
+      { method: 'POST' }
     ),
   detectProviderModels: (name: string) =>
     req<{ provider: ProviderConfig; defaults: AppDefaults }>(
@@ -77,6 +116,19 @@ export const api = {
     req<BotSnapshot>(`/api/bots/${encodeURIComponent(botId)}/files/${encodeURIComponent(filename)}`, {
       method: 'PUT',
       body: JSON.stringify({ content }),
+    }),
+  updateBotSettings: (
+    botId: string,
+    body: {
+      name?: string;
+      avatar?: { palette?: string; head?: string; eyes?: string };
+      visibility?: 'private' | 'public' | 'shared';
+      shared_with?: string[];
+    }
+  ) =>
+    req<BotSnapshot>(`/api/bots/${encodeURIComponent(botId)}/settings`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
     }),
   updateBotSwarmModels: (botId: string, swarmAllowedModels: string[]) =>
     req<BotSnapshot>(`/api/bots/${encodeURIComponent(botId)}/swarm-models`, {
@@ -137,6 +189,7 @@ export const api = {
         model?: string;
         prompt_tokens: number;
         completion_tokens: number;
+        cached_tokens?: number;
         cost_usd: number;
         latency_ms: number;
         status: string;
@@ -148,6 +201,10 @@ export const api = {
     req<Session>(`/api/sessions/${encodeURIComponent(id)}/workspace`, {
       method: 'PATCH',
       body: JSON.stringify({ workspace_dir: workspaceDir }),
+    }),
+  resetSessionCost: (id: string, remoteId?: string) =>
+    req<Session>(`${apiBase(remoteId)}/sessions/${encodeURIComponent(id)}/cost-reset`, {
+      method: 'POST',
     }),
   pickFolder: () => req<{ path: string; canceled: boolean }>('/api/dialog/pick-folder', { method: 'POST' }),
   deleteSession: (id: string, remoteId?: string) =>
@@ -213,7 +270,8 @@ export const api = {
     }),
   sessionStreamUrl: (sessionId: string, remoteId?: string) =>
     `${apiBase(remoteId)}/sessions/${encodeURIComponent(sessionId)}/stream`,
-  listMCPServers: () => req<{ servers: MCPServerStatus[] }>('/api/mcp/servers'),
+  listMCPServers: () =>
+    req<{ servers: MCPServerStatus[]; user_permissions?: Record<string, boolean> }>('/api/mcp/servers'),
   upsertMCPServer: (body: {
     name: string;
     transport: 'stdio' | 'http' | 'sse';

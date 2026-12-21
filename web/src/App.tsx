@@ -15,6 +15,7 @@ import {
   Paperclip,
   Plus,
   RotateCcw,
+  RotateCw,
   Settings,
   SlidersHorizontal,
   Sparkles,
@@ -93,6 +94,7 @@ export default function App() {
   const [creatingBot, setCreatingBot] = useState(false);
   const [metaBranchConfirm, setMetaBranchConfirm] = useState<{ messageId: string } | null>(null);
   const [branching, setBranching] = useState(false);
+  const [resettingCost, setResettingCost] = useState(false);
 
   // Konami Code Elemental Dragon-Lair Floor Easter Egg
   const [activeFloor, setActiveFloor] = useState<ElementalFloor | null>(null);
@@ -119,19 +121,9 @@ export default function App() {
   const [input, setInput] = useState('');
   const [selectedProvider, setSelectedProvider] = useState('');
   const [selectedModel, setSelectedModel] = useState('');
-  const [favoriteModels, setFavoriteModels] = useState<string[]>(() => {
-    try {
-      const raw = localStorage.getItem('tiamat_favorite_models');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) return parsed.filter((x): x is string => typeof x === 'string');
-      }
-    } catch {
-      // ignore storage errors
-    }
-    return [];
-  });
-  const favoritesSyncedRef = useRef(false);
+  const [favoriteModels, setFavoriteModels] = useState<string[]>([]);
+  const favoriteModelsRef = useRef<string[]>([]);
+  favoriteModelsRef.current = favoriteModels;
   const [effortLevel, setEffortLevel] = useState<string>(() => {
     try {
       return localStorage.getItem('tiamat_effort') || '';
@@ -150,6 +142,8 @@ export default function App() {
   const bottomRef = useRef<HTMLDivElement>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const shouldAutoScrollRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const programmaticScrollRef = useRef(false);
   const isDesktop = typeof window !== 'undefined' && Boolean(window.__tiamatDesktop);
 
   useEffect(() => {
@@ -174,6 +168,12 @@ export default function App() {
     queryKey: ['providers'],
     queryFn: () => api.getProviders(),
     enabled: isAuthenticated,
+  });
+
+  const myFavoritesQuery = useQuery({
+    queryKey: ['my-favorites', currentUser?.id],
+    queryFn: api.getMyFavorites,
+    enabled: isAuthenticated && !!currentUser?.id,
   });
 
   const remotesQuery = useQuery({
@@ -295,45 +295,64 @@ export default function App() {
     }
   }, [providersQuery.data?.defaults?.theme]);
 
-  // Sync saved favorite models from backend config.yaml on initial load
+  const favStorageKey = currentUser?.id ? `tiamat_favorite_models:${currentUser.id}` : '';
+
+  // Load user-scoped cached favorites on user switch, then sync from per-user backend endpoint (N19)
   useEffect(() => {
-    if (favoritesSyncedRef.current || !providersQuery.data?.defaults) return;
-    favoritesSyncedRef.current = true;
-    const saved = providersQuery.data.defaults.favorite_models;
-    if (Array.isArray(saved) && saved.length > 0) {
-      setFavoriteModels(saved);
-      try {
-        localStorage.setItem('tiamat_favorite_models', JSON.stringify(saved));
-      } catch {
-        // ignore
-      }
+    if (!favStorageKey) {
+      setFavoriteModels([]);
+      return;
     }
-  }, [providersQuery.data?.defaults]);
+    try {
+      const raw = localStorage.getItem(favStorageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          setFavoriteModels(parsed.filter((x): x is string => typeof x === 'string'));
+          return;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    setFavoriteModels([]);
+  }, [favStorageKey]);
+
+  useEffect(() => {
+    if (!favStorageKey || !myFavoritesQuery.data) return;
+    const saved = myFavoritesQuery.data.favorite_models ?? [];
+    setFavoriteModels(saved);
+    try {
+      localStorage.setItem(favStorageKey, JSON.stringify(saved));
+    } catch {
+      // ignore storage errors
+    }
+  }, [favStorageKey, myFavoritesQuery.data]);
 
   const handleToggleFavoriteModel = useCallback(
     (key: string) => {
-      setFavoriteModels((prev) => {
-        const exists = prev.includes(key);
-        const next = exists ? prev.filter((x) => x !== key) : [key, ...prev];
+      const prev = favoriteModelsRef.current;
+      const exists = prev.includes(key);
+      const next = exists ? prev.filter((x) => x !== key) : [key, ...prev];
+      setFavoriteModels(next);
+      if (favStorageKey) {
         try {
-          localStorage.setItem('tiamat_favorite_models', JSON.stringify(next));
+          localStorage.setItem(favStorageKey, JSON.stringify(next));
         } catch {
-          // ignore
+          // ignore storage errors
         }
-        api.updateDefaults({ favorite_models: next }).catch(() => {});
-        return next;
-      });
+      }
+      api.updateMyFavorites(next).catch(() => {});
     },
-    []
+    [favStorageKey]
   );
 
   const handleToggleTheme = () => {
-    setDark((prev) => {
-      const next = !prev;
-      const theme = next ? 'dark' : 'light';
-      api.updateDefaults({ theme }).catch(() => {});
-      return next;
-    });
+    const next = !dark;
+    setDark(next);
+    if (currentUser?.role === 'superadmin' || currentUser?.role === 'admin') {
+      api.updateDefaults({ theme: next ? 'dark' : 'light' }).catch(() => {});
+    }
   };
 
   const handleDeleteBot = async (botId: string) => {
@@ -428,20 +447,37 @@ export default function App() {
 
   useEffect(() => {
     shouldAutoScrollRef.current = true;
+    lastScrollTopRef.current = 0;
   }, [activeSessionId]);
 
+  // N21: Any intentional upward scroll (even small) immediately unlocks auto-scroll;
+  // only re-lock when the user scrolls back down near the bottom.
   const handleChatScroll = useCallback(() => {
     const el = chatScrollRef.current;
     if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    shouldAutoScrollRef.current = distanceFromBottom < 80;
+    const curTop = el.scrollTop;
+    if (programmaticScrollRef.current) {
+      programmaticScrollRef.current = false;
+      lastScrollTopRef.current = curTop;
+      return;
+    }
+    const prevTop = lastScrollTopRef.current;
+    lastScrollTopRef.current = curTop;
+    const distanceFromBottom = el.scrollHeight - curTop - el.clientHeight;
+    if (curTop < prevTop - 1) {
+      shouldAutoScrollRef.current = false;
+    } else if (distanceFromBottom < 40) {
+      shouldAutoScrollRef.current = true;
+    }
   }, []);
 
   useEffect(() => {
     if (!shouldAutoScrollRef.current) return;
     const el = chatScrollRef.current;
     if (el) {
+      programmaticScrollRef.current = true;
       el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
     } else {
       bottomRef.current?.scrollIntoView({ behavior: 'auto' });
     }
@@ -622,10 +658,9 @@ export default function App() {
     if (!activeSessionId) return;
     try {
       await api.cancelSessionTurn(activeSessionId, activeRemoteId || undefined);
-    } catch {
-      // ignore if already finished
-    } finally {
       setIsStreaming(false);
+    } catch (err) {
+      setStreamError(err instanceof Error ? `Failed to stop agent: ${err.message}` : 'Failed to stop agent');
     }
   };
 
@@ -683,6 +718,19 @@ export default function App() {
       return;
     }
     void performBranchSession(upToMessageId);
+  };
+
+  const handleResetSessionCost = async () => {
+    if (!activeSessionId || resettingCost) return;
+    setResettingCost(true);
+    try {
+      await api.resetSessionCost(activeSessionId, activeRemoteId || undefined);
+      await qc.invalidateQueries({ queryKey: ['session', activeRemoteId, activeSessionId] });
+    } catch (err) {
+      setStreamError(err instanceof Error ? `Failed to reset cost counter: ${err.message}` : 'Failed to reset cost counter');
+    } finally {
+      setResettingCost(false);
+    }
   };
 
   const messages: Message[] = activeSessionQuery.data?.messages ?? [];
@@ -788,6 +836,48 @@ export default function App() {
       pct,
     };
   }, [activeProviders, selectedProvider, selectedModel, sessionTracesQuery.data?.traces, messages, liveSegments]);
+
+  const sessionCostStats = useMemo(() => {
+    const traces = sessionTracesQuery.data?.traces ?? [];
+    const resetIso = activeSessionQuery.data?.session.cost_reset_at;
+    const resetMs = resetIso ? new Date(resetIso).getTime() : 0;
+
+    let totalCost = 0;
+    let promptTokens = 0;
+    let cachedTokens = 0;
+    let completionTokens = 0;
+    let calls = 0;
+
+    for (const tr of traces) {
+      if (tr.kind !== 'llm_call' && tr.kind !== 'swarm_agent') continue;
+      if (resetMs > 0) {
+        const ts = new Date(tr.created_at).getTime();
+        if (!Number.isNaN(ts) && ts < resetMs) continue;
+      }
+      totalCost += tr.cost_usd || 0;
+      promptTokens += tr.prompt_tokens || 0;
+      cachedTokens += tr.cached_tokens || 0;
+      completionTokens += tr.completion_tokens || 0;
+      calls++;
+    }
+
+    let label = '$0.00';
+    if (totalCost > 0) {
+      if (totalCost < 0.01) label = `$${totalCost.toFixed(4)}`;
+      else if (totalCost < 1) label = `$${totalCost.toFixed(3)}`;
+      else label = `$${totalCost.toFixed(2)}`;
+    }
+
+    return {
+      totalCost,
+      label,
+      promptTokens,
+      cachedTokens,
+      completionTokens,
+      calls,
+      hasReset: resetMs > 0,
+    };
+  }, [sessionTracesQuery.data?.traces, activeSessionQuery.data?.session.cost_reset_at]);
 
   if (authQuery.isLoading) {
     return (
@@ -978,83 +1068,104 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
-              {activeSessionId && (
+            <div className="flex flex-col items-end gap-1.5 shrink-0">
+              <div className="flex items-center gap-2">
+                {activeSessionId && (
+                  <button
+                    type="button"
+                    onClick={() => setSwarmWindowOpen((v) => !v)}
+                    className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                      swarmWindowOpen
+                        ? 'border-[var(--ink)] bg-[var(--ink)] text-[var(--bg)]'
+                        : 'border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-subtle)]'
+                    }`}
+                    title="Toggle Swarm Monitor mini-window"
+                  >
+                    <GitBranch className="h-3.5 w-3.5" />
+                    <span>Swarm</span>
+                    {activeSwarmCount > 0 && (
+                      <span className="rounded-full bg-amber-500/20 px-1.5 py-0.2 text-[10px] font-mono">
+                        {activeSwarmCount}
+                      </span>
+                    )}
+                  </button>
+                )}
+                {activeTeam && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingTeam(activeTeam);
+                      setTeamModalOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer"
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" /> Edit Team
+                  </button>
+                )}
+                {!activeTeam && activeBot && !activeRemoteId && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setDiscordBot(activeBot)}
+                      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-indigo-500/35 bg-indigo-500/10 px-3 py-1.5 text-xs font-medium text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/20 transition-colors cursor-pointer"
+                    >
+                      <MessageCircle className="h-3.5 w-3.5" />
+                      {activeBot.config.discord?.enabled ? 'Discord' : 'Connect Discord'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStudioBot(activeBot)}
+                      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer"
+                    >
+                      <SlidersHorizontal className="h-3.5 w-3.5" /> Bot Studio
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
-                  onClick={() => setSwarmWindowOpen((v) => !v)}
-                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                    swarmWindowOpen
-                      ? 'border-[var(--ink)] bg-[var(--ink)] text-[var(--bg)]'
-                      : 'border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-subtle)]'
-                  }`}
-                  title="Toggle Swarm Monitor mini-window"
+                  onClick={() => setSettingsOpen(true)}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer"
                 >
-                  <GitBranch className="h-3.5 w-3.5" />
-                  <span>Swarm</span>
-                  {activeSwarmCount > 0 && (
-                    <span className="rounded-full bg-amber-500/20 px-1.5 py-0.2 text-[10px] font-mono">
-                      {activeSwarmCount}
+                  <Settings className="h-3.5 w-3.5" /> Settings
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleStartNewSession()}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer"
+                >
+                  <Plus className="h-3.5 w-3.5" /> New Chat
+                </button>
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                {activeSessionId && (
+                  <div className="flex items-center gap-1 shrink-0">
+                    <span
+                      title={`Estimated session spend${sessionCostStats.hasReset ? ' (since reset)' : ''}: $${sessionCostStats.totalCost.toFixed(6)} · ${sessionCostStats.calls} call(s) · ${sessionCostStats.promptTokens.toLocaleString()} in (${sessionCostStats.cachedTokens.toLocaleString()} cached) / ${sessionCostStats.completionTokens.toLocaleString()} out`}
+                      className="font-mono text-[10px] text-[var(--ink-muted)]"
+                    >
+                      {sessionCostStats.label}
                     </span>
-                  )}
-                </button>
-              )}
-              {activeTeam && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingTeam(activeTeam);
-                    setTeamModalOpen(true);
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer"
-                >
-                  <SlidersHorizontal className="h-3.5 w-3.5" /> Edit Team
-                </button>
-              )}
-              {!activeTeam && activeBot && !activeRemoteId && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => setDiscordBot(activeBot)}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-500/35 bg-indigo-500/10 px-3 py-1.5 text-xs font-medium text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/20 transition-colors cursor-pointer"
-                  >
-                    <MessageCircle className="h-3.5 w-3.5" />
-                    {activeBot.config.discord?.enabled ? 'Discord' : 'Connect Discord'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setStudioBot(activeBot)}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer"
-                  >
-                    <SlidersHorizontal className="h-3.5 w-3.5" /> Bot Studio
-                  </button>
-                </>
-              )}
-              <div className="flex flex-col items-end gap-1.5">
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setSettingsOpen(true)}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer"
-                  >
-                    <Settings className="h-3.5 w-3.5" /> Settings
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleStartNewSession()}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer"
-                  >
-                    <Plus className="h-3.5 w-3.5" /> New Chat
-                  </button>
-                </div>
+                    <button
+                      type="button"
+                      disabled={resettingCost}
+                      onClick={handleResetSessionCost}
+                      title="Reset session cost counter to $0.00 (only calculate spend from now on)"
+                      aria-label="Reset session cost counter"
+                      className="rounded p-0.5 text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] disabled:opacity-40 transition-colors cursor-pointer"
+                    >
+                      <RotateCw className={`h-2.5 w-2.5 ${resettingCost ? 'animate-spin' : ''}`} />
+                    </button>
+                    <span className="text-[10px] text-[var(--border)] select-none">|</span>
+                  </div>
+                )}
                 <div
                   title={`${contextStats.currentTokens.toLocaleString()} / ${contextStats.maxTokens.toLocaleString()} tokens (${contextStats.pct.toFixed(1)}%)`}
-                  className="flex w-full items-center gap-2"
+                  className="flex items-center gap-2"
                 >
                   <span className="shrink-0 font-mono text-[10px] text-[var(--ink-muted)]">
                     Context : {contextStats.currentLabel}/{contextStats.maxLabel}
                   </span>
-                  <div className="h-1.5 flex-1 min-w-[64px] overflow-hidden rounded-full bg-[var(--surface-subtle)] border border-[var(--border)]/60">
+                  <div className="h-1.5 w-20 overflow-hidden rounded-full bg-[var(--surface-subtle)] border border-[var(--border)]/60">
                     <div
                       style={{ width: `${contextStats.pct}%` }}
                       className={`h-full rounded-full transition-all duration-300 ${
@@ -1421,6 +1532,7 @@ export default function App() {
                     className="rounded-full border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink)] focus:outline-none cursor-pointer"
                   >
                     <option value="">Effort: Auto</option>
+                    <option value="none">Effort: None</option>
                     <option value="low">Effort: Low</option>
                     <option value="medium">Effort: Medium</option>
                     <option value="high">Effort: High</option>

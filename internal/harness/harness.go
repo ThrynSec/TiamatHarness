@@ -925,6 +925,8 @@ func (h *Harness) ConsolidateMemory(ctx context.Context, botID string, maxActive
 }
 
 // ForkSession creates a new session branched from parentSessionID up to upToMessageID (inclusive).
+// It validates upToMessageID if provided (N14) and copies referenced session attachments to the
+// forked session directory while rewriting their URLs (K04).
 func (h *Harness) ForkSession(ctx context.Context, parentSessionID, upToMessageID, newTitle, ownerUserID string) (store.Session, error) {
 	parent, err := h.store.GetSession(ctx, parentSessionID)
 	if err != nil {
@@ -933,6 +935,21 @@ func (h *Harness) ForkSession(ctx context.Context, parentSessionID, upToMessageI
 	msgs, err := h.store.ListMessages(ctx, parentSessionID)
 	if err != nil {
 		return store.Session{}, err
+	}
+
+	toCopy := msgs
+	if upToMessageID != "" {
+		pivotIdx := -1
+		for i, m := range msgs {
+			if m.ID == upToMessageID {
+				pivotIdx = i
+				break
+			}
+		}
+		if pivotIdx < 0 {
+			return store.Session{}, fmt.Errorf("message %q not found in session %q", upToMessageID, parentSessionID)
+		}
+		toCopy = msgs[:pivotIdx+1]
 	}
 
 	if newTitle == "" {
@@ -963,7 +980,42 @@ func (h *Harness) ForkSession(ctx context.Context, parentSessionID, upToMessageI
 		return store.Session{}, err
 	}
 
-	for _, m := range msgs {
+	attachmentsRoot := filepath.Join(filepath.Dir(h.workspacesDir), "attachments")
+	parentAttDir := filepath.Join(attachmentsRoot, parentSessionID)
+	forkedAttDir := filepath.Join(attachmentsRoot, forked.ID)
+	copiedAtts := make(map[string]bool)
+
+	for _, m := range toCopy {
+		attJSON := m.AttachmentsJSON
+		if strings.TrimSpace(attJSON) != "" {
+			var attList []map[string]any
+			if err := json.Unmarshal([]byte(attJSON), &attList); err == nil && len(attList) > 0 {
+				changed := false
+				for _, entry := range attList {
+					attID, _ := entry["id"].(string)
+					if attID == "" || strings.ContainsAny(attID, `/\`) || strings.Contains(attID, "..") {
+						continue
+					}
+					if !copiedAtts[attID] {
+						srcPath := filepath.Join(parentAttDir, attID)
+						if data, readErr := os.ReadFile(srcPath); readErr == nil {
+							if mkErr := os.MkdirAll(forkedAttDir, 0o700); mkErr == nil {
+								_ = os.WriteFile(filepath.Join(forkedAttDir, attID), data, 0o600)
+							}
+						}
+						copiedAtts[attID] = true
+					}
+					entry["url"] = fmt.Sprintf("/api/sessions/%s/attachments/%s", forked.ID, attID)
+					changed = true
+				}
+				if changed {
+					if rewritten, mErr := json.Marshal(attList); mErr == nil {
+						attJSON = string(rewritten)
+					}
+				}
+			}
+		}
+
 		_, err := h.store.AppendMessage(ctx, store.Message{
 			SessionID:       forked.ID,
 			Role:            m.Role,
@@ -972,13 +1024,10 @@ func (h *Harness) ForkSession(ctx context.Context, parentSessionID, upToMessageI
 			Reasoning:       m.Reasoning,
 			ToolCallsJSON:   m.ToolCallsJSON,
 			ToolCallID:      m.ToolCallID,
-			AttachmentsJSON: m.AttachmentsJSON,
+			AttachmentsJSON: attJSON,
 		})
 		if err != nil {
 			return forked, err
-		}
-		if upToMessageID != "" && m.ID == upToMessageID {
-			break
 		}
 	}
 	return forked, nil

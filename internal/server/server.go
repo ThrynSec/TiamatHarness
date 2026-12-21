@@ -114,6 +114,14 @@ func (s *Server) SetBots(bm *bot.Manager) {
 			}
 			return nil
 		})
+		s.mcp.SetBotBuiltinAllowlistFunc(func(botID string) ([]string, bool) {
+			if rt, ok := bm.Get(botID); ok {
+				if bl := rt.Snapshot().Config.BuiltinAllowlist; bl != nil {
+					return *bl, true
+				}
+			}
+			return nil, false
+		})
 	}
 }
 
@@ -162,7 +170,22 @@ func (s *Server) SetMCP(mm *mcp.Manager) {
 			})
 		}
 		s.wireChannelAuthorizer()
+		mm.SetUserMCPAuthorizer(s.isUserMCPAllowed)
 	}
+}
+
+func (s *Server) isUserMCPAllowed(userID, role, serverName string) bool {
+	if userID == "" || s.store == nil {
+		return false
+	}
+	allowed, configured, err := s.store.IsUserMCPAllowed(context.Background(), userID, serverName)
+	if err != nil {
+		return false
+	}
+	if configured {
+		return allowed
+	}
+	return isAdminRole(role)
 }
 
 func (s *Server) wireChannelAuthorizer() {
@@ -256,6 +279,8 @@ func (s *Server) buildRouter() chi.Router {
 
 			r.Get("/config", s.handleGetConfig)
 			r.Get("/providers", s.handleListProviders)
+			r.Get("/me/favorites", s.handleGetMyFavorites)
+			r.Put("/me/favorites", s.handleUpdateMyFavorites)
 
 			// Admin-only routes (V-02)
 			r.Group(func(r chi.Router) {
@@ -263,9 +288,14 @@ func (s *Server) buildRouter() chi.Router {
 				r.Get("/users", s.handleListUsers)
 				r.Post("/users", s.handleCreateUser)
 				r.Delete("/users/{id}", s.handleDeleteUser)
+				r.Get("/users/{id}/mcp", s.handleGetUserMCPPermissions)
+				r.Put("/users/{id}/mcp", s.handleUpdateUserMCPPermissions)
 				r.Put("/config/defaults", s.handleUpdateDefaults)
 				r.Put("/providers/{name}", s.handleUpdateProvider)
+				r.Put("/providers/{name}/pricing", s.handleUpdateProviderModelPricing)
 				r.Post("/providers/{name}/detect", s.handleDetectProviderModels)
+				r.Post("/pricing/sync", s.handleSyncLivePricing)
+				r.Post("/pricing/reset", s.handleResetPricing)
 				r.Post("/mcp/servers", s.handleUpsertMCPServer)
 				r.Post("/mcp/servers/{name}/reconnect", s.handleReconnectMCPServer)
 				r.Delete("/mcp/servers/{name}", s.handleDeleteMCPServer)
@@ -278,6 +308,7 @@ func (s *Server) buildRouter() chi.Router {
 			r.Post("/bots", s.handleCreateBot)
 			r.Get("/bots/{id}", s.handleGetBot)
 			r.Post("/bots/{id}/meta-session", s.handleOpenBotMetaSession)
+			r.Patch("/bots/{id}/settings", s.handleUpdateBotSettings)
 			r.Put("/bots/{id}/files/{filename}", s.handleUpdateBotFile)
 			r.Put("/bots/{id}/swarm-models", s.handleUpdateBotSwarmModels)
 			r.Put("/bots/{id}/mcp-allowlist", s.handleUpdateBotMCPAllowlist)
@@ -308,6 +339,7 @@ func (s *Server) buildRouter() chi.Router {
 			r.Get("/sessions/{id}", s.handleGetSession)
 			r.Get("/sessions/{id}/workspace-file", s.handleGetSessionWorkspaceFile)
 			r.Patch("/sessions/{id}/workspace", s.handleUpdateSessionWorkspace)
+			r.Post("/sessions/{id}/cost-reset", s.handleResetSessionCost)
 			r.Delete("/sessions/{id}", s.handleDeleteSession)
 			r.Get("/sessions/{id}/traces", s.handleListTraces)
 			r.Post("/sessions/{id}/attachments", s.handleUploadAttachment)
@@ -434,7 +466,7 @@ func (s *Server) sameOriginCORSMiddleware(next http.Handler) http.Handler {
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "ok",
-		"version": "0.7.3",
+		"version": "0.8.2",
 		"time":    time.Now().UTC(),
 	})
 }

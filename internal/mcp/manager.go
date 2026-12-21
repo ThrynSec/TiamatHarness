@@ -118,8 +118,29 @@ func ChannelActorFromCtx(ctx context.Context) (string, string) {
 	return "", ""
 }
 
+type ctxUserActorKey struct{}
+
+type userActor struct {
+	userID string
+	role   string
+}
+
+// WithUserContext attaches the authenticated local/web user identity and role to ctx
+// so Manager.ListToolsForContext and Manager.Execute enforce per-user MCP server permissions.
+func WithUserContext(ctx context.Context, userID, role string) context.Context {
+	return context.WithValue(ctx, ctxUserActorKey{}, userActor{userID: userID, role: role})
+}
+
+// UserFromCtx returns the authenticated userID and role attached to ctx, if any.
+func UserFromCtx(ctx context.Context) (string, string) {
+	if v, ok := ctx.Value(ctxUserActorKey{}).(userActor); ok {
+		return v.userID, v.role
+	}
+	return "", ""
+}
+
 // Manager coordinates MCP servers (stdio, Streamable HTTP/SSE, in-process), built-in tools,
-// per-bot allowlists, and Human-in-the-Loop (HITL) approval gates.
+// per-bot allowlists, per-user MCP permissions, and Human-in-the-Loop (HITL) approval gates.
 type Manager struct {
 	mu                     sync.RWMutex
 	servers                map[string]*managedServer
@@ -127,6 +148,7 @@ type Manager struct {
 	pendingApprovals       map[string]*ApprovalRequest
 	botAllowlistFn         func(botID string) []string
 	botBuiltinAllowlistFn  func(botID string) ([]string, bool)
+	userMCPAuthorizerFn    func(userID, role, serverName string) bool
 	channelAuthorizerFn    func(botID, channel, actorID, toolName string) bool
 	onApprovalRequired     func(req ApprovalRequest)
 	defaultExecutionModeFn func() string
@@ -159,6 +181,14 @@ func (m *Manager) SetBotBuiltinAllowlistFunc(fn func(botID string) ([]string, bo
 func (m *Manager) SetChannelAuthorizer(fn func(botID, channel, actorID, toolName string) bool) {
 	m.mu.Lock()
 	m.channelAuthorizerFn = fn
+	m.mu.Unlock()
+}
+
+// SetUserMCPAuthorizer sets a callback enforced in ListToolsForContext and Execute
+// to check whether userID/role is permitted by an admin to use a given external MCP server.
+func (m *Manager) SetUserMCPAuthorizer(fn func(userID, role, serverName string) bool) {
+	m.mu.Lock()
+	m.userMCPAuthorizerFn = fn
 	m.mu.Unlock()
 }
 
@@ -330,7 +360,7 @@ func (m *Manager) initializeAndDiscover(ctx context.Context, ms *managedServer) 
 	initReq.Params.ProtocolVersion = mcptypes.LATEST_PROTOCOL_VERSION
 	initReq.Params.ClientInfo = mcptypes.Implementation{
 		Name:    "tiamat-harness",
-		Version: "0.7.3",
+		Version: "0.8.2",
 	}
 	if _, err := ms.client.Initialize(initCtx, initReq); err != nil {
 		return fmt.Errorf("initialize mcp server %q: %w", ms.name, err)
@@ -392,9 +422,17 @@ func (m *Manager) ListServers() []ServerStatus {
 
 // ListTools returns all tools accessible to botID, filtered by the bot's builtin_allowlist and mcp_allowlist.
 func (m *Manager) ListTools(botID string) []provider.ToolDefinition {
+	return m.ListToolsForContext(context.Background(), botID)
+}
+
+// ListToolsForContext returns all tools accessible to botID for the user in ctx,
+// enforcing builtin_allowlist, per-bot mcp_allowlist (never exposing external MCPs to
+// temporary bots with empty botID), and admin-configured per-user MCP server permissions.
+func (m *Manager) ListToolsForContext(ctx context.Context, botID string) []provider.ToolDefinition {
 	m.mu.RLock()
 	allowFn := m.botAllowlistFn
 	builtinAllowFn := m.botBuiltinAllowlistFn
+	userAuthFn := m.userMCPAuthorizerFn
 	var builtins []provider.ToolDefinition
 	for _, b := range m.builtins {
 		builtins = append(builtins, b.def)
@@ -423,17 +461,24 @@ func (m *Manager) ListTools(botID string) []provider.ToolDefinition {
 		filtered = append(filtered, builtins...)
 	}
 
-	// 2. Filter external MCP tools by mcp_allowlist.
-	if botID == "" || allowFn == nil {
-		filtered = append(filtered, externals...)
-	} else {
-		allowlist := allowFn(botID)
-		if len(allowlist) > 0 {
-			for _, t := range externals {
-				if matchesAllowlist(t.Name, allowlist) {
-					filtered = append(filtered, t)
-				}
+	// 2. Filter external MCP tools by per-bot mcp_allowlist and per-user MCP permissions.
+	// Temporary bots (botID == "") never receive external MCP servers (N03).
+	userID, userRole := UserFromCtx(ctx)
+	if botID != "" {
+		var allowlist []string
+		hasAllowlistCheck := allowFn != nil
+		if hasAllowlistCheck {
+			allowlist = allowFn(botID)
+		}
+		for _, t := range externals {
+			if hasAllowlistCheck && !matchesAllowlist(t.Name, allowlist) {
+				continue
 			}
+			serverName, _, _ := strings.Cut(t.Name, "__")
+			if userAuthFn != nil && userID != "" && !userAuthFn(userID, userRole, serverName) {
+				continue
+			}
+			filtered = append(filtered, t)
 		}
 	}
 
@@ -557,16 +602,27 @@ func (m *Manager) Execute(ctx context.Context, botID, sessionID, toolName string
 		return "", fmt.Errorf("unknown tool %q", toolName)
 	}
 
+	// Temporary bots (empty botID) are never allowed to invoke external MCP servers (N03).
+	if botID == "" {
+		return "", fmt.Errorf("external MCP tool %q is not available for temporary bots", toolName)
+	}
+
 	m.mu.RLock()
 	allowFn := m.botAllowlistFn
+	userAuthFn := m.userMCPAuthorizerFn
 	ms, exists := m.servers[serverName]
 	m.mu.RUnlock()
 	if !exists {
 		return "", fmt.Errorf("mcp server %q not found", serverName)
 	}
-	if botID != "" && allowFn != nil {
+	if allowFn != nil {
 		if !matchesAllowlist(toolName, allowFn(botID)) {
 			return "", fmt.Errorf("tool %q is not allowlisted for bot %q", toolName, botID)
+		}
+	}
+	if userID, userRole := UserFromCtx(ctx); userAuthFn != nil && userID != "" {
+		if !userAuthFn(userID, userRole, serverName) {
+			return "", fmt.Errorf("mcp server %q is not authorized for this user", serverName)
 		}
 	}
 
@@ -578,13 +634,10 @@ func (m *Manager) Execute(ctx context.Context, botID, sessionID, toolName string
 		return "", err
 	}
 
-	// 4. Execute against the MCP server (with one auto-restart retry for stdio servers).
-	res, err := m.callMCPTool(ctx, ms, rawToolName, args)
-	if err != nil && (ms.cfg.Transport == "stdio" || ms.cfg.Transport == "") {
-		_ = m.connectManagedServer(ctx, ms)
-		res, err = m.callMCPTool(ctx, ms, rawToolName, args)
-	}
-	return res, err
+	// 4. Execute against the MCP server without implicit blind retries (N05).
+	// Retrying automatically after an arbitrary error risks duplicating non-idempotent side effects;
+	// operators can explicitly reconnect a crashed server via Settings -> MCP.
+	return m.callMCPTool(ctx, ms, rawToolName, args)
 }
 
 func (m *Manager) callMCPTool(ctx context.Context, ms *managedServer, rawToolName string, args json.RawMessage) (string, error) {

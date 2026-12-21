@@ -18,35 +18,52 @@ interface BotStudioDrawerProps {
   onOpenDiscord?: (bot: BotSnapshot) => void;
 }
 
+function yamlScalar(v: string): string {
+  if (/^[a-zA-Z0-9._/-]+$/.test(v) && !/^(true|false|null|yes|no|on|off|~)$/i.test(v)) {
+    return v;
+  }
+  return JSON.stringify(v);
+}
+
 function serializeBotYaml(bot: BotSnapshot): string {
   const lines = [
-    `id: ${bot.config.id}`,
-    `name: ${bot.config.name}`,
+    `id: ${yamlScalar(bot.config.id)}`,
+    `name: ${yamlScalar(bot.config.name)}`,
   ];
-  if (bot.config.owner_id) lines.push(`owner_id: ${bot.config.owner_id}`);
-  lines.push(`visibility: ${bot.config.visibility || 'private'}`);
+  if (bot.config.owner_id) lines.push(`owner_id: ${yamlScalar(bot.config.owner_id)}`);
+  lines.push(`visibility: ${yamlScalar(bot.config.visibility || 'private')}`);
   if (bot.config.shared_with && bot.config.shared_with.length > 0) {
     lines.push('shared_with:');
     for (const uid of bot.config.shared_with) {
-      lines.push(`  - ${uid}`);
+      lines.push(`  - ${yamlScalar(uid)}`);
     }
   }
-  if (bot.config.provider) lines.push(`provider: ${bot.config.provider}`);
-  if (bot.config.model) lines.push(`model: ${bot.config.model}`);
+  if (bot.config.provider) lines.push(`provider: ${yamlScalar(bot.config.provider)}`);
+  if (bot.config.model) lines.push(`model: ${yamlScalar(bot.config.model)}`);
   lines.push('avatar:');
-  lines.push(`  palette: ${bot.config.avatar?.palette || 'warm_sage'}`);
-  lines.push(`  head: ${bot.config.avatar?.head || 'horned'}`);
-  lines.push(`  eyes: ${bot.config.avatar?.eyes || 'dots'}`);
+  lines.push(`  palette: ${yamlScalar(bot.config.avatar?.palette || 'warm_sage')}`);
+  lines.push(`  head: ${yamlScalar(bot.config.avatar?.head || 'horned')}`);
+  lines.push(`  eyes: ${yamlScalar(bot.config.avatar?.eyes || 'dots')}`);
   if (bot.config.mcp_allowlist && bot.config.mcp_allowlist.length > 0) {
     lines.push('mcp_allowlist:');
     for (const item of bot.config.mcp_allowlist) {
-      lines.push(`  - ${item}`);
+      lines.push(`  - ${yamlScalar(item)}`);
+    }
+  }
+  if (Array.isArray(bot.config.builtin_allowlist)) {
+    if (bot.config.builtin_allowlist.length === 0) {
+      lines.push('builtin_allowlist: []');
+    } else {
+      lines.push('builtin_allowlist:');
+      for (const item of bot.config.builtin_allowlist) {
+        lines.push(`  - ${yamlScalar(item)}`);
+      }
     }
   }
   if (bot.config.swarm_allowed_models && bot.config.swarm_allowed_models.length > 0) {
     lines.push('swarm_allowed_models:');
     for (const item of bot.config.swarm_allowed_models) {
-      lines.push(`  - ${item}`);
+      lines.push(`  - ${yamlScalar(item)}`);
     }
   }
   return lines.join('\n') + '\n';
@@ -69,6 +86,7 @@ export const BotStudioDrawer: React.FC<BotStudioDrawerProps> = ({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [allUsers, setAllUsers] = useState<User[]>([]);
   const [mcpServers, setMcpServers] = useState<MCPServerStatus[]>([]);
+  const [mcpUserPerms, setMcpUserPerms] = useState<Record<string, boolean>>({});
   const [mcpBusy, setMcpBusy] = useState(false);
 
   useEffect(() => {
@@ -79,7 +97,10 @@ export const BotStudioDrawer: React.FC<BotStudioDrawerProps> = ({
       .catch(() => {});
     api
       .listMCPServers()
-      .then((res) => setMcpServers(res.servers ?? []))
+      .then((res) => {
+        setMcpServers(res.servers ?? []);
+        setMcpUserPerms(res.user_permissions ?? {});
+      })
       .catch(() => {});
   }, [bot?.id]);
 
@@ -120,23 +141,18 @@ export const BotStudioDrawer: React.FC<BotStudioDrawerProps> = ({
   };
 
   const handleAvatarChange = async (palette: AvatarPalette, head: AvatarHead, eyes: AvatarEyes) => {
-    const nextBot: BotSnapshot = {
-      ...bot,
-      config: { ...bot.config, avatar: { palette, head, eyes } },
-    };
-    const yamlContent = serializeBotYaml(nextBot);
-    const updated = await api.updateBotFile(bot.id, 'bot.yaml', yamlContent);
-    onUpdated(updated);
+    const updated = await api.updateBotSettings(bot.id, {
+      avatar: { palette, head, eyes },
+    });
+    if (updated && updated.config) onUpdated(updated);
   };
 
   const handleVisibilityChange = async (visibility: 'private' | 'public' | 'shared', sharedWith: string[]) => {
-    const nextBot: BotSnapshot = {
-      ...bot,
-      config: { ...bot.config, visibility, shared_with: sharedWith },
-    };
-    const yamlContent = serializeBotYaml(nextBot);
-    const updated = await api.updateBotFile(bot.id, 'bot.yaml', yamlContent);
-    onUpdated(updated);
+    const updated = await api.updateBotSettings(bot.id, {
+      visibility,
+      shared_with: sharedWith,
+    });
+    if (updated && updated.config) onUpdated(updated);
   };
 
   const currentVisibility = (bot.config.visibility as 'private' | 'public' | 'shared') || 'private';
@@ -462,15 +478,25 @@ export const BotStudioDrawer: React.FC<BotStudioDrawerProps> = ({
                           )}
                           <span className="truncate font-mono text-[11px]">{srv.name}</span>
                         </div>
-                        <span
-                          className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9px] font-medium ${
-                            srv.status === 'connected'
-                              ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                              : 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
-                          }`}
-                        >
-                          {srv.status === 'connected' ? `${srv.tool_count} tools` : srv.status}
-                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {mcpUserPerms[srv.name] === false && (
+                            <span
+                              title="Disabled for your user account by an admin"
+                              className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-medium text-amber-600 dark:text-amber-400"
+                            >
+                              User blocked
+                            </span>
+                          )}
+                          <span
+                            className={`rounded-full px-1.5 py-0.5 text-[9px] font-medium ${
+                              srv.status === 'connected'
+                                ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                                : 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                            }`}
+                          >
+                            {srv.status === 'connected' ? `${srv.tool_count} tools` : srv.status}
+                          </span>
+                        </div>
                       </button>
                     );
                   })}

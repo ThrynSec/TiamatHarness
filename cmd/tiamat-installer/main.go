@@ -49,7 +49,7 @@ var (
 )
 
 const (
-	appVersion    = "0.7.3"
+	appVersion    = "0.8.2"
 	uninstallKey  = `Software\Microsoft\Windows\CurrentVersion\Uninstall\TiamatHarness`
 	imageIcon     = 1
 	lrDefault     = 0x00000040
@@ -321,6 +321,47 @@ func removeFromUserPath(dir string) error {
 	return k.SetExpandStringValue("Path", strings.Join(kept, ";"))
 }
 
+func pickInstallFolder(currentDir string) string {
+	initDir := strings.TrimSpace(currentDir)
+	if initDir != "" {
+		if st, err := os.Stat(initDir); err != nil || !st.IsDir() {
+			parent := filepath.Dir(initDir)
+			if st2, err2 := os.Stat(parent); err2 == nil && st2.IsDir() {
+				initDir = parent
+			} else {
+				initDir = ""
+			}
+		}
+	}
+	ps := strings.Join([]string{
+		`Add-Type -AssemblyName System.Windows.Forms`,
+		`$owner = New-Object System.Windows.Forms.Form`,
+		`$owner.TopMost = $true`,
+		`$owner.ShowInTaskbar = $false`,
+		`$owner.WindowState = [System.Windows.Forms.FormWindowState]::Minimized`,
+		`$f = New-Object System.Windows.Forms.FolderBrowserDialog`,
+		`$f.Description = 'Choose Tiamat Harness Installation Folder'`,
+		`$f.ShowNewFolderButton = $true`,
+		`if ($env:TIAMAT_BROWSE_INIT -and (Test-Path -LiteralPath $env:TIAMAT_BROWSE_INIT)) { $f.SelectedPath = $env:TIAMAT_BROWSE_INIT }`,
+		`try {`,
+		`  if ($f.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($f.SelectedPath) }`,
+		`} finally {`,
+		`  $f.Dispose()`,
+		`  $owner.Dispose()`,
+		`}`,
+	}, "; ")
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-WindowStyle", "Hidden", "-Command", ps)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if initDir != "" {
+		cmd.Env = append(os.Environ(), "TIAMAT_BROWSE_INIT="+initDir)
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
 func buildInstallerHTML(isUninstall bool, defDir string) string {
 	mode := "install"
 	if isUninstall {
@@ -354,11 +395,19 @@ func buildInstallerHTML(isUninstall bool, defDir string) string {
   .hero p { font-size: 12.5px; color: #98968E; margin-top: 4px; line-height: 1.45; }
   .card { background: #1C1C1F; border: 1px solid #2A2A2E; border-radius: 14px; padding: 16px; }
   label.field-label { display: block; font-size: 11.5px; color: #98968E; margin-bottom: 6px; font-weight: 500; }
+  .dir-row { display: flex; align-items: center; gap: 8px; }
   input[type=text] {
-    width: 100%%; background: #141416; border: 1px solid #2A2A2E; border-radius: 10px;
+    flex: 1; min-width: 0; background: #141416; border: 1px solid #2A2A2E; border-radius: 10px;
     padding: 9px 12px; color: #EDEDEA; font-family: Consolas, monospace; font-size: 12px; outline: none;
   }
   input[type=text]:focus { border-color: #B85D5D; }
+  .btn-browse {
+    flex-shrink: 0; border-radius: 10px; padding: 9px 13px; font-size: 12px; font-weight: 600;
+    background: #232327; color: #EDEDEA; border: 1px solid #2A2A2E; cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .btn-browse:hover:not(:disabled) { border-color: #4A4A52; background: #2A2A30; }
+  .btn-browse:disabled { opacity: 0.45; cursor: not-allowed; }
   .checks { display: flex; flex-direction: column; gap: 10px; margin-top: 14px; }
   .check { display: flex; align-items: center; gap: 9px; font-size: 12.5px; color: #D4D3CE; cursor: pointer; }
   .check input { accent-color: #C94A38; width: 15px; height: 15px; cursor: pointer; }
@@ -399,7 +448,10 @@ func buildInstallerHTML(isUninstall bool, defDir string) string {
 
       <div class="card" id="install-panel">
         <label class="field-label">Installation Folder</label>
-        <input id="installDir" type="text" value="%s" />
+        <div class="dir-row">
+          <input id="installDir" type="text" value="%s" />
+          <button type="button" class="btn-browse" id="browseBtn" onclick="browseFolder()">Browse…</button>
+        </div>
         <div class="checks">
           <label class="check"><input id="desktop" type="checkbox" checked /> Create Desktop shortcut</label>
           <label class="check"><input id="startMenu" type="checkbox" checked /> Create Start Menu shortcuts (Desktop, Console &amp; Uninstall)</label>
@@ -434,6 +486,24 @@ func buildInstallerHTML(isUninstall bool, defDir string) string {
     document.getElementById('install-panel').style.display = 'none';
     document.getElementById('uninstall-panel').style.display = 'block';
     document.getElementById('mainBtn').textContent = 'Uninstall';
+  }
+
+  async function browseFolder() {
+    const btn = document.getElementById('browseBtn');
+    const inp = document.getElementById('installDir');
+    btn.disabled = true;
+    btn.textContent = 'Opening…';
+    try {
+      const picked = await window.setupBrowse(inp.value);
+      if (picked) {
+        inp.value = picked;
+      }
+    } catch (_) {
+      // ignore if canceled
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Browse…';
+    }
   }
 
   async function runAction() {
@@ -554,6 +624,9 @@ func main() {
 		w.Dispatch(func() {
 			procPostMsgW.Call(hwnd, wmClose, 0, 0)
 		})
+	})
+	_ = w.Bind("setupBrowse", func(currentDir string) string {
+		return pickInstallFolder(currentDir)
 	})
 	_ = w.Bind("setupInstall", func(opts InstallOptions) InstallResult {
 		res := performInstall(opts)

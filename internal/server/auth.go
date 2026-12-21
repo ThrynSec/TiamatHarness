@@ -261,7 +261,131 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	if users == nil {
 		users = []store.User{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"users": users})
+	mcpPerms := make(map[string]map[string]bool, len(users))
+	for _, u := range users {
+		mcpPerms[u.ID] = s.effectiveUserMCPPermissions(u.ID, u.Role)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"users":           users,
+		"mcp_permissions": mcpPerms,
+	})
+}
+
+func (s *Server) effectiveUserMCPPermissions(userID, role string) map[string]bool {
+	out := make(map[string]bool)
+	if s.mcp == nil {
+		return out
+	}
+	for _, srv := range s.mcp.ListServers() {
+		out[srv.Name] = s.isUserMCPAllowed(userID, role, srv.Name)
+	}
+	return out
+}
+
+func (s *Server) handleGetUserMCPPermissions(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var target store.User
+	if id == superadminUser.ID {
+		target = superadminUser
+	} else {
+		u, err := s.store.GetUserByID(r.Context(), id)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "user not found")
+			return
+		}
+		target = u
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user_id":     target.ID,
+		"permissions": s.effectiveUserMCPPermissions(target.ID, target.Role),
+	})
+}
+
+func (s *Server) handleUpdateUserMCPPermissions(w http.ResponseWriter, r *http.Request) {
+	caller, ok := currentUser(r.Context())
+	if !ok || !isAdminRole(caller.Role) {
+		writeError(w, http.StatusForbidden, "admin privileges required")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	var target store.User
+	if id == superadminUser.ID {
+		target = superadminUser
+	} else {
+		u, err := s.store.GetUserByID(r.Context(), id)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "user not found")
+			return
+		}
+		target = u
+	}
+	var body struct {
+		Permissions map[string]bool `json:"permissions"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if err := s.store.SetUserMCPPermissions(r.Context(), target.ID, body.Permissions); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user_id":     target.ID,
+		"permissions": s.effectiveUserMCPPermissions(target.ID, target.Role),
+	})
+}
+
+func (s *Server) handleGetMyFavorites(w http.ResponseWriter, r *http.Request) {
+	u, ok := currentUser(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	favs, exists, err := s.store.GetUserFavorites(r.Context(), u.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	// One-time seamless migration for local superadmin from legacy config.yaml defaults.favorite_models.
+	if !exists && u.ID == superadminUser.ID && s.cfg != nil && len(s.cfg.Defaults.FavoriteModels) > 0 {
+		favs = append([]string(nil), s.cfg.Defaults.FavoriteModels...)
+		_ = s.store.SetUserFavorites(r.Context(), u.ID, favs)
+	}
+	if favs == nil {
+		favs = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"favorite_models": favs})
+}
+
+func (s *Server) handleUpdateMyFavorites(w http.ResponseWriter, r *http.Request) {
+	u, ok := currentUser(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	var body struct {
+		FavoriteModels []string `json:"favorite_models"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	seen := make(map[string]bool)
+	clean := make([]string, 0, len(body.FavoriteModels))
+	for _, raw := range body.FavoriteModels {
+		m := strings.TrimSpace(raw)
+		if m == "" || seen[m] {
+			continue
+		}
+		seen[m] = true
+		clean = append(clean, m)
+	}
+	if err := s.store.SetUserFavorites(r.Context(), u.ID, clean); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"favorite_models": clean})
 }
 
 func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {

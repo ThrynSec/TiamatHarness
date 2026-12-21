@@ -189,3 +189,77 @@ func TestBuiltinAllowlistAndChannelAuthorizerF04F05(t *testing.T) {
 		t.Fatalf("expected discord admin to execute run_python, got res=%q err=%v", res, err)
 	}
 }
+
+func TestV074TempBotIsolationPerUserMCPAndNoBlindRetry(t *testing.T) {
+	ctx := context.Background()
+
+	calls := 0
+	srv := mcpserver.NewMCPServer("ops", "1.0.0")
+	srv.AddTool(
+		mcptypes.NewTool("ping", mcptypes.WithDescription("Pings")),
+		func(ctx context.Context, req mcptypes.CallToolRequest) (*mcptypes.CallToolResult, error) {
+			return mcptypes.NewToolResultText("pong"), nil
+		},
+	)
+	srv.AddTool(
+		mcptypes.NewTool("side_effect", mcptypes.WithDescription("Returns an error after running once")),
+		func(ctx context.Context, req mcptypes.CallToolRequest) (*mcptypes.CallToolResult, error) {
+			calls++
+			return mcptypes.NewToolResultError("boom"), nil
+		},
+	)
+
+	mgr := NewManager()
+	defer mgr.Close()
+	mgr.SetDefaultExecutionModeFunc(func() string { return ExecModeYOLO })
+	mgr.RegisterBuiltin(provider.ToolDefinition{Name: "workspace_read"}, false, func(ctx context.Context, botID, sessionID string, args json.RawMessage) (string, error) {
+		return "ok", nil
+	})
+	if err := mgr.AddInProcessServer(ctx, "ops", srv, nil); err != nil {
+		t.Fatalf("AddInProcessServer: %v", err)
+	}
+	mgr.SetBotAllowlistFunc(func(botID string) []string {
+		if botID == "bot-1" {
+			return []string{"ops"}
+		}
+		return nil
+	})
+	mgr.SetUserMCPAuthorizer(func(userID, role, serverName string) bool {
+		return userID == "alice" && serverName == "ops"
+	})
+
+	// N03: Temporary bot (empty botID) only gets built-ins and cannot execute external MCP tools.
+	tempTools := mgr.ListToolsForContext(WithUserContext(ctx, "alice", "admin"), "")
+	if len(tempTools) != 1 || tempTools[0].Name != "workspace_read" {
+		t.Fatalf("N03 breach: temporary bot saw external MCP tools: %+v", tempTools)
+	}
+	if _, err := mgr.Execute(WithUserContext(ctx, "alice", "admin"), "", "s1", "ops__ping", nil); err == nil {
+		t.Fatalf("N03 breach: temporary bot executed external MCP tool")
+	}
+
+	// Per-user MCP authorization: alice allowed, bob denied (both ListToolsForContext and Execute).
+	bobCtx := WithUserContext(ctx, "bob", "user")
+	bobTools := mgr.ListToolsForContext(bobCtx, "bot-1")
+	for _, tool := range bobTools {
+		if strings.HasPrefix(tool.Name, "ops__") {
+			t.Fatalf("bob should not see ops MCP tools, got %+v", bobTools)
+		}
+	}
+	if _, err := mgr.Execute(bobCtx, "bot-1", "s1", "ops__ping", nil); err == nil || !strings.Contains(err.Error(), "not authorized") {
+		t.Fatalf("expected per-user MCP denial for bob, got %v", err)
+	}
+
+	aliceCtx := WithUserContext(ctx, "alice", "user")
+	if out, err := mgr.Execute(aliceCtx, "bot-1", "s1", "ops__ping", nil); err != nil || out != "pong" {
+		t.Fatalf("expected alice to call ops__ping, got %q err=%v", out, err)
+	}
+
+	// N05: Tool errors must never silently invoke the tool a second time.
+	calls = 0
+	if _, err := mgr.Execute(aliceCtx, "bot-1", "s1", "ops__side_effect", nil); err == nil {
+		t.Fatalf("expected side_effect error")
+	}
+	if calls != 1 {
+		t.Fatalf("N05 breach: expected exactly 1 tool execution, got %d", calls)
+	}
+}

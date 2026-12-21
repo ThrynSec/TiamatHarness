@@ -23,16 +23,23 @@ type providerDTO struct {
 	Models      []config.ModelConfig `json:"models"`
 }
 
-func toProviderDTOs(list []config.ProviderConfig) []providerDTO {
+func (s *Server) toProviderDTOs(list []config.ProviderConfig) []providerDTO {
 	out := make([]providerDTO, 0, len(list))
 	for _, p := range list {
 		disp := p.DisplayName
 		if disp == "" {
 			disp = p.Name
 		}
-		models := p.Models
-		if models == nil {
-			models = []config.ModelConfig{}
+		models := make([]config.ModelConfig, len(p.Models))
+		for i, m := range p.Models {
+			if !m.CustomPrice && m.InputCostPer1M == 0 && m.OutputCostPer1M == 0 && s.providers != nil && s.providers.Pricing() != nil {
+				if pr, ok := s.providers.Pricing().Lookup(p.Name, m.ID); ok {
+					m.InputCostPer1M = pr.InputPer1M
+					m.OutputCostPer1M = pr.OutputPer1M
+					m.CachedInputCostPer1M = pr.CachedInputPer1M
+				}
+			}
+			models[i] = m
 		}
 		out = append(out, providerDTO{
 			Name:        p.Name,
@@ -53,14 +60,19 @@ func toProviderDTOs(list []config.ProviderConfig) []providerDTO {
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"defaults":  s.cfg.Defaults,
-		"providers": toProviderDTOs(s.cfg.Providers),
+		"providers": s.toProviderDTOs(s.cfg.Providers),
 	})
 }
 
 func (s *Server) handleListProviders(w http.ResponseWriter, r *http.Request) {
+	updatedAt := ""
+	if s.providers != nil && s.providers.Pricing() != nil {
+		updatedAt = s.providers.Pricing().UpdatedAt()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"providers": toProviderDTOs(s.cfg.Providers),
-		"defaults":  s.cfg.Defaults,
+		"providers":          s.toProviderDTOs(s.cfg.Providers),
+		"defaults":           s.cfg.Defaults,
+		"pricing_updated_at": updatedAt,
 	})
 }
 
@@ -75,12 +87,22 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		APIKey   string `json:"api_key"`
 		BaseURL  string `json:"base_url"`
+		Protocol string `json:"protocol"`
 		ClearKey bool   `json:"clear_key"`
 		Enabled  *bool  `json:"enabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
+	}
+
+	if pc.Name == "other" && body.Protocol != "" {
+		proto := strings.ToLower(strings.TrimSpace(body.Protocol))
+		if proto != "openai" && proto != "anthropic" {
+			writeError(w, http.StatusBadRequest, "protocol must be openai or anthropic")
+			return
+		}
+		pc.Protocol = proto
 	}
 
 	newBase := strings.TrimSpace(body.BaseURL)
@@ -90,7 +112,7 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// V-03: Never forward an existing stored API key to a newly-supplied host.
-		if !body.ClearKey && pc.NeedsAPIKey() && strings.TrimSpace(body.APIKey) == "" {
+		if !body.ClearKey && pc.BaseURL != "" && (pc.NeedsAPIKey() || pc.APIKey != "") && strings.TrimSpace(body.APIKey) == "" {
 			writeError(w, http.StatusBadRequest, "api_key must be re-supplied when changing base_url")
 			return
 		}
@@ -109,7 +131,7 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 		_ = s.providers.Register(pc)
 		_ = config.Save(s.cfg)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"provider": toProviderDTOs([]config.ProviderConfig{pc})[0],
+			"provider": s.toProviderDTOs([]config.ProviderConfig{pc})[0],
 			"defaults": s.cfg.Defaults,
 		})
 		return
@@ -128,7 +150,7 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "Model auto-detection failed: "+err.Error())
 		return
 	}
-	pc.Models = models
+	pc.Models = s.providers.ApplyCatalogPricing(pc.Name, models, pc.Models)
 	pc.Enabled = true
 	s.cfg.UpsertProvider(pc)
 
@@ -148,7 +170,7 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"provider": toProviderDTOs([]config.ProviderConfig{pc})[0],
+		"provider": s.toProviderDTOs([]config.ProviderConfig{pc})[0],
 		"defaults": s.cfg.Defaults,
 	})
 }
@@ -165,7 +187,7 @@ func (s *Server) handleDetectProviderModels(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadGateway, "Model auto-detection failed: "+err.Error())
 		return
 	}
-	pc.Models = models
+	pc.Models = s.providers.ApplyCatalogPricing(pc.Name, models, pc.Models)
 	pc.Enabled = true
 	s.cfg.UpsertProvider(pc)
 	_ = s.providers.Register(pc)
@@ -176,8 +198,133 @@ func (s *Server) handleDetectProviderModels(w http.ResponseWriter, r *http.Reque
 	}
 	_ = config.Save(s.cfg)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"provider": toProviderDTOs([]config.ProviderConfig{pc})[0],
+		"provider": s.toProviderDTOs([]config.ProviderConfig{pc})[0],
 		"defaults": s.cfg.Defaults,
+	})
+}
+
+func (s *Server) handleUpdateProviderModelPricing(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	pc, ok := s.cfg.FindProvider(name)
+	if !ok {
+		writeError(w, http.StatusNotFound, "provider not found")
+		return
+	}
+	var body struct {
+		ModelID              string  `json:"model_id"`
+		InputCostPer1M       float64 `json:"input_cost_per_1m"`
+		OutputCostPer1M      float64 `json:"output_cost_per_1m"`
+		CachedInputCostPer1M float64 `json:"cached_input_cost_per_1m"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	modelID := strings.TrimSpace(body.ModelID)
+	if modelID == "" {
+		writeError(w, http.StatusBadRequest, "model_id is required")
+		return
+	}
+	if body.InputCostPer1M < 0 || body.OutputCostPer1M < 0 || body.CachedInputCostPer1M < 0 {
+		writeError(w, http.StatusBadRequest, "prices must be >= 0")
+		return
+	}
+	found := false
+	for i := range pc.Models {
+		if pc.Models[i].ID == modelID {
+			pc.Models[i].InputCostPer1M = body.InputCostPer1M
+			pc.Models[i].OutputCostPer1M = body.OutputCostPer1M
+			pc.Models[i].CachedInputCostPer1M = body.CachedInputCostPer1M
+			pc.Models[i].CustomPrice = true
+			found = true
+			break
+		}
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "model not found for provider")
+		return
+	}
+	s.cfg.UpsertProvider(pc)
+	_ = s.providers.Register(pc)
+	if s.providers.Pricing() != nil {
+		_ = s.providers.Pricing().SetModelPrice(pc.Name, modelID, provider.ModelPricing{
+			InputPer1M:       body.InputCostPer1M,
+			OutputPer1M:      body.OutputCostPer1M,
+			CachedInputPer1M: body.CachedInputCostPer1M,
+		})
+	}
+	if err := config.Save(s.cfg); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"provider": s.toProviderDTOs([]config.ProviderConfig{pc})[0],
+	})
+}
+
+func (s *Server) handleSyncLivePricing(w http.ResponseWriter, r *http.Request) {
+	if s.providers == nil || s.providers.Pricing() == nil {
+		writeError(w, http.StatusServiceUnavailable, "pricing catalog unavailable")
+		return
+	}
+	updated, err := s.providers.Pricing().SyncLive(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	for i := range s.cfg.Providers {
+		pc := s.cfg.Providers[i]
+		for j := range pc.Models {
+			if pc.Models[j].CustomPrice {
+				continue
+			}
+			if pr, ok := s.providers.Pricing().Lookup(pc.Name, pc.Models[j].ID); ok {
+				pc.Models[j].InputCostPer1M = pr.InputPer1M
+				pc.Models[j].OutputCostPer1M = pr.OutputPer1M
+				pc.Models[j].CachedInputCostPer1M = pr.CachedInputPer1M
+			}
+		}
+		s.cfg.Providers[i] = pc
+		_ = s.providers.Register(pc)
+	}
+	_ = config.Save(s.cfg)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"updated":            updated,
+		"pricing_updated_at": s.providers.Pricing().UpdatedAt(),
+		"providers":          s.toProviderDTOs(s.cfg.Providers),
+	})
+}
+
+func (s *Server) handleResetPricing(w http.ResponseWriter, r *http.Request) {
+	if s.providers == nil || s.providers.Pricing() == nil {
+		writeError(w, http.StatusServiceUnavailable, "pricing catalog unavailable")
+		return
+	}
+	if err := s.providers.Pricing().ResetToDefaults(); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	for i := range s.cfg.Providers {
+		pc := s.cfg.Providers[i]
+		for j := range pc.Models {
+			pc.Models[j].CustomPrice = false
+			if pr, ok := s.providers.Pricing().Lookup(pc.Name, pc.Models[j].ID); ok {
+				pc.Models[j].InputCostPer1M = pr.InputPer1M
+				pc.Models[j].OutputCostPer1M = pr.OutputPer1M
+				pc.Models[j].CachedInputCostPer1M = pr.CachedInputPer1M
+			} else {
+				pc.Models[j].InputCostPer1M = 0
+				pc.Models[j].OutputCostPer1M = 0
+				pc.Models[j].CachedInputCostPer1M = 0
+			}
+		}
+		s.cfg.Providers[i] = pc
+		_ = s.providers.Register(pc)
+	}
+	_ = config.Save(s.cfg)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pricing_updated_at": s.providers.Pricing().UpdatedAt(),
+		"providers":          s.toProviderDTOs(s.cfg.Providers),
 	})
 }
 

@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -130,6 +131,11 @@ func DetectModels(ctx context.Context, pc config.ProviderConfig) ([]config.Model
 			MaxContextLength int    `json:"max_context_length"`
 			ContextWindow    int    `json:"context_window"`
 			InputTokenLimit  int    `json:"input_token_limit"`
+			Pricing          *struct {
+				Prompt         any `json:"prompt"`
+				Completion     any `json:"completion"`
+				InputCacheRead any `json:"input_cache_read"`
+			} `json:"pricing"`
 		} `json:"data"`
 		Models []struct {
 			ID              string `json:"id"`
@@ -150,6 +156,19 @@ func DetectModels(ctx context.Context, pc config.ProviderConfig) ([]config.Model
 		}
 		return inferContextWindow(id)
 	}
+	parsePerTokenToPer1M := func(v any) float64 {
+		switch x := v.(type) {
+		case float64:
+			if x > 0 {
+				return x * 1_000_000.0
+			}
+		case string:
+			if f, err := strconv.ParseFloat(strings.TrimSpace(x), 64); err == nil && f > 0 {
+				return f * 1_000_000.0
+			}
+		}
+		return 0
+	}
 
 	seen := make(map[string]bool)
 	var models []config.ModelConfig
@@ -165,11 +184,17 @@ func DetectModels(ctx context.Context, pc config.ProviderConfig) ([]config.Model
 		if label == "" {
 			label = m.ID
 		}
-		models = append(models, config.ModelConfig{
+		mc := config.ModelConfig{
 			ID:            m.ID,
 			Name:          label,
 			ContextWindow: pickCtx(m.ID, m.ContextWindow, m.ContextLength, m.MaxContextLength, m.InputTokenLimit),
-		})
+		}
+		if m.Pricing != nil {
+			mc.InputCostPer1M = parsePerTokenToPer1M(m.Pricing.Prompt)
+			mc.OutputCostPer1M = parsePerTokenToPer1M(m.Pricing.Completion)
+			mc.CachedInputCostPer1M = parsePerTokenToPer1M(m.Pricing.InputCacheRead)
+		}
+		models = append(models, mc)
 	}
 	for _, m := range parsed.Models {
 		id := m.ID

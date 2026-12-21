@@ -166,6 +166,33 @@ func (s *Server) handleUpdateSessionWorkspace(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, updated)
 }
 
+func (s *Server) handleResetSessionCost(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if u, ok := currentUser(r.Context()); !ok || !s.canManageSession(u, sess) {
+		writeError(w, http.StatusForbidden, "only the session owner can reset this session's cost counter")
+		return
+	}
+	if _, err := s.store.ResetSessionCost(r.Context(), id); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	updated, err := s.store.GetSession(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
 func (s *Server) handlePickFolder(w http.ResponseWriter, r *http.Request) {
 	if runtime.GOOS != "windows" {
 		writeError(w, http.StatusNotImplemented, "native folder picker is currently supported on Windows")
@@ -413,14 +440,18 @@ func (s *Server) handleListTraces(w http.ResponseWriter, r *http.Request) {
 }
 
 type postMessageRequest struct {
-	Content         string       `json:"content"`
-	AuthorName      string       `json:"author_name,omitempty"`
-	Provider        string       `json:"provider,omitempty"`
-	Model           string       `json:"model,omitempty"`
-	System          string       `json:"system,omitempty"`
-	ReasoningEffort string       `json:"reasoning_effort,omitempty"`
-	ExecutionMode   string       `json:"execution_mode,omitempty"`
-	Attachments     []Attachment `json:"attachments,omitempty"`
+	Content              string       `json:"content"`
+	AuthorName           string       `json:"author_name,omitempty"`
+	Provider             string       `json:"provider,omitempty"`
+	Model                string       `json:"model,omitempty"`
+	System               string       `json:"system,omitempty"`
+	ReasoningEffort      string       `json:"reasoning_effort,omitempty"`
+	ExecutionMode        string       `json:"execution_mode,omitempty"`
+	Attachments          []Attachment `json:"attachments,omitempty"`
+	CallerUserID         string       `json:"-"`
+	CallerRole           string       `json:"-"`
+	RegenerateAfterMsgID string       `json:"-"`
+	RegenerateOldIDs     []string     `json:"-"`
 }
 
 func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
@@ -434,7 +465,8 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if u, ok := currentUser(r.Context()); !ok || !s.canManageSession(u, sess) {
+	caller, hasUser := currentUser(r.Context())
+	if !hasUser || !s.canManageSession(caller, sess) {
 		writeError(w, http.StatusForbidden, "only the session owner can post messages to this session")
 		return
 	}
@@ -449,12 +481,13 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	// V-01: Reject per-request yolo escalation from non-admins.
 	if req.ExecutionMode == mcp.ExecModeYOLO {
-		caller, hasU := currentUser(r.Context())
-		if !hasU || !isAdminRole(caller.Role) {
+		if !isAdminRole(caller.Role) {
 			writeError(w, http.StatusForbidden, "admin privileges required for yolo execution mode")
 			return
 		}
 	}
+	req.CallerUserID = caller.ID
+	req.CallerRole = caller.Role
 
 	var attJSON string
 	if len(req.Attachments) > 0 {
@@ -570,7 +603,8 @@ func (s *Server) handleRegenerateMessage(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if u, ok := currentUser(r.Context()); !ok || !s.canManageSession(u, sess) {
+	caller, hasUser := currentUser(r.Context())
+	if !hasUser || !s.canManageSession(caller, sess) {
 		writeError(w, http.StatusForbidden, "only the session owner can regenerate answers")
 		return
 	}
@@ -583,8 +617,7 @@ func (s *Server) handleRegenerateMessage(w http.ResponseWriter, r *http.Request)
 	}
 	// V-01: Reject per-request yolo escalation from non-admins.
 	if req.ExecutionMode == mcp.ExecModeYOLO {
-		caller, hasU := currentUser(r.Context())
-		if !hasU || !isAdminRole(caller.Role) {
+		if !isAdminRole(caller.Role) {
 			writeError(w, http.StatusForbidden, "admin privileges required for yolo execution mode")
 			return
 		}
@@ -597,26 +630,31 @@ func (s *Server) handleRegenerateMessage(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	var lastUser *store.Message
+	lastUserIdx := -1
 	for i := len(msgs) - 1; i >= 0; i-- {
 		if msgs[i].Role == "user" {
-			m := msgs[i]
-			lastUser = &m
+			lastUserIdx = i
 			break
 		}
 	}
-	if lastUser == nil {
+	if lastUserIdx < 0 {
 		writeError(w, http.StatusBadRequest, "no user message to regenerate from")
 		return
 	}
-
-	if _, err := s.store.DeleteMessagesAfter(r.Context(), sessionID, lastUser.ID); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+	lastUser := msgs[lastUserIdx]
+	var oldIDs []string
+	for i := lastUserIdx + 1; i < len(msgs); i++ {
+		oldIDs = append(oldIDs, msgs[i].ID)
 	}
 
+	// D04: Do not delete the previous assistant reply yet; keep it in SQLite until the
+	// regenerated response succeeds so provider errors or cancellations never destroy history.
 	req.Content = lastUser.Content
 	req.AuthorName = lastUser.AuthorName
+	req.CallerUserID = caller.ID
+	req.CallerRole = caller.Role
+	req.RegenerateAfterMsgID = lastUser.ID
+	req.RegenerateOldIDs = oldIDs
 	go s.runLLMTurn(context.Background(), sess, req)
 
 	writeJSON(w, http.StatusAccepted, map[string]any{

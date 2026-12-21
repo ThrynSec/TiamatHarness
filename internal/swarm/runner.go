@@ -247,7 +247,7 @@ func (r *Runner) Spawn(ctx context.Context, parentBotID, sessionID, parentTraceI
 				allowed[t] = true
 			}
 		}
-		for _, t := range r.mcp.ListTools(parentBotID) {
+		for _, t := range r.mcp.ListToolsForContext(wctx, parentBotID) {
 			if allowed[t.Name] {
 				workerTools = append(workerTools, t)
 			}

@@ -31,11 +31,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [selectedName, setSelectedName] = useState<string>('openai');
   const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [baseUrlDraft, setBaseUrlDraft] = useState('');
+  const [protocolDraft, setProtocolDraft] = useState<'openai' | 'anthropic'>('openai');
   const [busy, setBusy] = useState(false);
+  const [pricingBusy, setPricingBusy] = useState(false);
+  const [modelFilter, setModelFilter] = useState('');
+  const [editingPriceModelId, setEditingPriceModelId] = useState<string | null>(null);
+  const [priceInDraft, setPriceInDraft] = useState('');
+  const [priceCachedDraft, setPriceCachedDraft] = useState('');
+  const [priceOutDraft, setPriceOutDraft] = useState('');
   const [statusMsg, setStatusMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   // Users management state
   const [users, setUsers] = useState<User[]>([]);
+  const [userMcpPerms, setUserMcpPerms] = useState<Record<string, Record<string, boolean>>>({});
+  const [mcpPermBusyKey, setMcpPermBusyKey] = useState<string | null>(null);
   const [newUsername, setNewUsername] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [newRole, setNewRole] = useState<'user' | 'admin'>('user');
@@ -81,13 +90,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (!canManageUsers) return;
     api
       .listUsers()
-      .then((res) => setUsers(res.users ?? []))
+      .then((res) => {
+        setUsers(res.users ?? []);
+        setUserMcpPerms(res.mcp_permissions ?? {});
+      })
       .catch(() => {});
   };
 
   useEffect(() => {
     if (open && section === 'users') {
       loadUsers();
+      loadMCPServers();
     }
     if (open && section === 'remotes') {
       loadRemotes();
@@ -105,7 +118,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     if (!selected) return;
     setBaseUrlDraft(selected.base_url);
+    setProtocolDraft(selected.protocol === 'anthropic' ? 'anthropic' : 'openai');
     setApiKeyDraft('');
+    setEditingPriceModelId(null);
+    setModelFilter('');
     setStatusMsg(null);
   }, [selected?.name, open]);
 
@@ -136,6 +152,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const res = await api.updateProvider(selected.name, {
         api_key: apiKeyDraft.trim() || undefined,
         base_url: baseUrlDraft.trim() || selected.base_url,
+        protocol: selected.name === 'other' ? protocolDraft : undefined,
         enabled: true,
       });
       setApiKeyDraft('');
@@ -210,22 +227,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 backdrop-blur-[2px] p-4">
-      <div className="flex h-[82vh] max-h-[720px] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--bg)] shadow-2xl">
+      <div className="flex h-[82vh] max-h-[720px] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--bg)] shadow-2xl">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-[var(--border)] px-6 py-4">
-          <div className="flex items-center gap-6">
-            <div>
+        <div className="flex items-center justify-between gap-4 border-b border-[var(--border)] px-6 py-4">
+          <div className="flex items-center gap-5 min-w-0">
+            <div className="min-w-0">
               <h2 className="font-serif text-2xl leading-tight">Settings</h2>
-              <p className="text-xs text-[var(--ink-muted)]">
-                Configure API providers, default models, and user accounts.
+              <p className="text-xs text-[var(--ink-muted)] truncate">
+                Providers, MCP, Swarm, remotes &amp; users.
               </p>
             </div>
             {canManageUsers && (
-              <div className="flex rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1 text-xs">
+              <div className="flex shrink-0 items-center gap-0.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1 text-xs">
                 <button
                   type="button"
                   onClick={() => setSection('providers')}
-                  className={`rounded-lg px-3 py-1 font-medium transition-colors cursor-pointer ${
+                  className={`inline-flex items-center whitespace-nowrap rounded-lg px-2.5 py-1.5 font-medium transition-colors cursor-pointer ${
                     section === 'providers'
                       ? 'bg-[var(--ink)] text-[var(--bg)]'
                       : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
@@ -236,46 +253,46 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setSection('mcp')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 font-medium transition-colors cursor-pointer ${
+                  className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 font-medium transition-colors cursor-pointer ${
                     section === 'mcp'
                       ? 'bg-[var(--ink)] text-[var(--bg)]'
                       : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
                   }`}
                 >
-                  <Plug className="h-3.5 w-3.5" /> MCP
+                  <Plug className="h-3.5 w-3.5 shrink-0" /> MCP
                 </button>
                 <button
                   type="button"
                   onClick={() => setSection('swarm')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 font-medium transition-colors cursor-pointer ${
+                  className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 font-medium transition-colors cursor-pointer ${
                     section === 'swarm'
                       ? 'bg-[var(--ink)] text-[var(--bg)]'
                       : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
                   }`}
                 >
-                  <GitBranch className="h-3.5 w-3.5" /> Swarm Models
+                  <GitBranch className="h-3.5 w-3.5 shrink-0" /> Swarm Models
                 </button>
                 <button
                   type="button"
                   onClick={() => setSection('remotes')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 font-medium transition-colors cursor-pointer ${
+                  className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 font-medium transition-colors cursor-pointer ${
                     section === 'remotes'
                       ? 'bg-[var(--ink)] text-[var(--bg)]'
                       : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
                   }`}
                 >
-                  <Globe className="h-3.5 w-3.5" /> Remote Servers
+                  <Globe className="h-3.5 w-3.5 shrink-0" /> Remote Servers
                 </button>
                 <button
                   type="button"
                   onClick={() => setSection('users')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 font-medium transition-colors cursor-pointer ${
+                  className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 font-medium transition-colors cursor-pointer ${
                     section === 'users'
                       ? 'bg-[var(--ink)] text-[var(--bg)]'
                       : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
                   }`}
                 >
-                  <Users className="h-3.5 w-3.5" /> Users
+                  <Users className="h-3.5 w-3.5 shrink-0" /> Users
                 </button>
               </div>
             )}
@@ -283,7 +300,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-2 text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] cursor-pointer"
+            className="shrink-0 rounded-lg p-2 text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] cursor-pointer"
           >
             <X className="h-5 w-5" />
           </button>
@@ -549,9 +566,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           disabled={busy}
                           onClick={async () => {
                             if (window.confirm(`Disconnect and remove MCP server "${s.name}"?`)) {
-                              const res = await api.deleteMCPServer(s.name);
-                              setMcpServers(res.servers ?? []);
-                              onChanged();
+                              setBusy(true);
+                              setMcpMsg(null);
+                              try {
+                                const res = await api.deleteMCPServer(s.name);
+                                setMcpServers(res.servers ?? []);
+                                onChanged();
+                              } catch (err) {
+                                setMcpMsg({
+                                  kind: 'err',
+                                  text: err instanceof Error ? err.message : String(err),
+                                });
+                              } finally {
+                                setBusy(false);
+                              }
                             }
                           }}
                           title="Remove MCP server"
@@ -917,37 +945,110 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   No web users created yet. Only the local desktop <code>superadmin</code> account is active.
                 </p>
               ) : (
-                <div className="space-y-1.5">
-                  {users.map((u) => (
-                    <div
-                      key={u.id}
-                      className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5"
-                    >
-                      <div className="flex items-center gap-2.5">
-                        <Shield className="h-4 w-4 text-[var(--ink-muted)]" />
-                        <div>
-                          <div className="text-xs font-medium">{u.username}</div>
-                          <div className="font-mono text-[10px] text-[var(--ink-muted)]">{u.role}</div>
+                <div className="space-y-2.5">
+                  {users.map((u) => {
+                    const perms = userMcpPerms[u.id] ?? {};
+                    return (
+                      <div
+                        key={u.id}
+                        className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 space-y-2.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2.5">
+                            <Shield className="h-4 w-4 text-[var(--ink-muted)]" />
+                            <div>
+                              <div className="text-xs font-medium">{u.username}</div>
+                              <div className="font-mono text-[10px] text-[var(--ink-muted)]">{u.role}</div>
+                            </div>
+                          </div>
+                          {u.id !== currentUser?.id && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                if (window.confirm(`Delete user "${u.username}"?`)) {
+                                  await api.deleteUser(u.id);
+                                  loadUsers();
+                                  onChanged();
+                                }
+                              }}
+                              className="rounded-lg p-1.5 text-[var(--ink-muted)] hover:bg-rose-500/10 hover:text-rose-500 cursor-pointer"
+                              title="Delete user"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="border-t border-[var(--border)]/70 pt-2 space-y-1.5">
+                          <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-muted)]">
+                            <Plug className="h-3 w-3" />
+                            <span>MCP Server Access</span>
+                          </div>
+                          {mcpServers.length === 0 ? (
+                            <p className="text-[11px] text-[var(--ink-muted)]">
+                              No MCP servers configured yet. Add them in the MCP tab.
+                            </p>
+                          ) : (
+                            <div className="flex flex-wrap gap-1.5">
+                              {mcpServers.map((srv) => {
+                                const allowed = perms[srv.name] ?? (u.role === 'admin' || u.role === 'superadmin');
+                                const toggleKey = `${u.id}:${srv.name}`;
+                                const isToggling = mcpPermBusyKey === toggleKey;
+                                return (
+                                  <button
+                                    key={srv.name}
+                                    type="button"
+                                    disabled={isToggling}
+                                    onClick={async () => {
+                                      setMcpPermBusyKey(toggleKey);
+                                      setUserMsg(null);
+                                      try {
+                                        const res = await api.updateUserMCPPermissions(u.id, {
+                                          [srv.name]: !allowed,
+                                        });
+                                        setUserMcpPerms((prev) => ({
+                                          ...prev,
+                                          [u.id]: res.permissions ?? prev[u.id],
+                                        }));
+                                        onChanged();
+                                      } catch (err) {
+                                        setUserMsg({
+                                          kind: 'err',
+                                          text: err instanceof Error ? err.message : String(err),
+                                        });
+                                      } finally {
+                                        setMcpPermBusyKey(null);
+                                      }
+                                    }}
+                                    title={
+                                      allowed
+                                        ? `Allowed — click to forbid ${u.username} from using ${srv.name}`
+                                        : `Forbidden — click to allow ${u.username} to use ${srv.name}`
+                                    }
+                                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-[11px] transition-colors cursor-pointer disabled:opacity-50 ${
+                                      allowed
+                                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                                        : 'border-rose-500/30 bg-rose-500/5 text-[var(--ink-muted)] line-through'
+                                    }`}
+                                  >
+                                    <span
+                                      className={`h-1.5 w-1.5 rounded-full ${
+                                        allowed ? 'bg-emerald-500' : 'bg-rose-500/70'
+                                      }`}
+                                    />
+                                    <span>{srv.name}</span>
+                                    <span className="text-[9px] font-sans no-underline opacity-80">
+                                      {allowed ? 'Allowed' : 'Forbidden'}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
                         </div>
                       </div>
-                      {u.id !== currentUser?.id && (
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            if (window.confirm(`Delete user "${u.username}"?`)) {
-                              await api.deleteUser(u.id);
-                              loadUsers();
-                              onChanged();
-                            }
-                          }}
-                          className="rounded-lg p-1.5 text-[var(--ink-muted)] hover:bg-rose-500/10 hover:text-rose-500 cursor-pointer"
-                          title="Delete user"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1081,19 +1182,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   )}
                 </div>
 
-                {selected.needs_api_key && (
+                {(selected.needs_api_key || selected.name === 'other') && (
                   <div className="space-y-1.5">
                     <label className="text-xs font-medium text-[var(--ink-muted)] flex items-center gap-1.5">
                       <KeyRound className="h-3.5 w-3.5" />
-                      API Key {selected.has_key && <span className="text-emerald-600 dark:text-emerald-400">(saved)</span>}
+                      API Key{' '}
+                      {!selected.needs_api_key && (
+                        <span className="text-[var(--ink-muted)] font-normal">(optional)</span>
+                      )}
+                      {selected.has_key && <span className="text-emerald-600 dark:text-emerald-400">(saved)</span>}
                     </label>
                     <input
                       type="password"
                       value={apiKeyDraft}
                       onChange={(e) => setApiKeyDraft(e.target.value)}
-                      placeholder={selected.has_key ? '•••••••••••••••• (leave blank to keep existing)' : 'Paste your API key…'}
+                      placeholder={
+                        selected.has_key
+                          ? '•••••••••••••••• (leave blank to keep existing)'
+                          : selected.needs_api_key
+                          ? 'Paste your API key…'
+                          : 'Optional API key (Bearer / x-api-key)…'
+                      }
                       className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 font-mono text-xs text-[var(--ink)] focus:outline-none focus:border-[var(--ink)]"
                     />
+                  </div>
+                )}
+
+                {selected.name === 'other' && (
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-[var(--ink-muted)]">
+                      API Protocol
+                    </label>
+                    <select
+                      value={protocolDraft}
+                      onChange={(e) => setProtocolDraft(e.target.value as 'openai' | 'anthropic')}
+                      className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-xs text-[var(--ink)] focus:outline-none focus:border-[var(--ink)] cursor-pointer"
+                    >
+                      <option value="openai">OpenAI-compatible (/v1/models &amp; /chat/completions)</option>
+                      <option value="anthropic">Anthropic-compatible (/v1/models &amp; /messages)</option>
+                    </select>
                   </div>
                 )}
 
@@ -1106,14 +1233,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     required
                     value={baseUrlDraft}
                     onChange={(e) => setBaseUrlDraft(e.target.value)}
+                    placeholder={selected.name === 'other' ? 'https://api.example.com/v1' : undefined}
                     className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 font-mono text-xs text-[var(--ink)] focus:outline-none focus:border-[var(--ink)]"
                   />
+                  {selected.name === 'other' && (
+                    <p className="text-[11px] text-[var(--ink-muted)]">
+                      Enter any HTTPS endpoint exposing <code>/models</code>. For local/LAN HTTP servers, use the <strong>Local</strong> provider.
+                    </p>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <button
                     type="submit"
-                    disabled={busy || (selected.needs_api_key && !selected.has_key && !apiKeyDraft.trim())}
+                    disabled={
+                      busy ||
+                      !baseUrlDraft.trim() ||
+                      (selected.needs_api_key && !selected.has_key && !apiKeyDraft.trim())
+                    }
                     className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--ink)] px-4 py-2 text-xs font-medium text-[var(--bg)] hover:opacity-90 disabled:opacity-40 cursor-pointer"
                   >
                     {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
@@ -1154,24 +1291,211 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 )}
 
-                {/* Detected Models Preview */}
-                {selected.models.length > 0 && (
-                  <div className="pt-2 space-y-2">
-                    <div className="text-xs font-medium text-[var(--ink-muted)]">
-                      Detected Models ({selected.models.length})
+                {/* Detected Models & Editable Pricing */}
+                {selected.models.length > 0 && (() => {
+                  const q = modelFilter.trim().toLowerCase();
+                  const filteredModels = q
+                    ? selected.models.filter((m) => m.id.toLowerCase().includes(q) || (m.name || '').toLowerCase().includes(q))
+                    : selected.models;
+                  const fmtRate = (v?: number) => {
+                    if (!v || v <= 0) return '$0';
+                    if (v < 0.01) return `$${v.toFixed(4)}`;
+                    if (v < 1) return `$${v.toFixed(3).replace(/0+$/, '').replace(/\.$/, '')}`;
+                    return `$${v.toFixed(2).replace(/\.00$/, '')}`;
+                  };
+                  return (
+                    <div className="pt-2 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs font-medium text-[var(--ink-muted)]">
+                          Detected Models &amp; Pricing ({selected.models.length}) · <span className="font-mono text-[10px]">USD / 1M tokens</span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={pricingBusy}
+                            onClick={async () => {
+                              setPricingBusy(true);
+                              setStatusMsg(null);
+                              try {
+                                const res = await api.syncLivePricing();
+                                setStatusMsg({
+                                  kind: 'ok',
+                                  text: `Synced ${res.updated} live model prices (saved to ~/.tiamat/pricing.json).`,
+                                });
+                                onChanged();
+                              } catch (err) {
+                                setStatusMsg({
+                                  kind: 'err',
+                                  text: err instanceof Error ? err.message : String(err),
+                                });
+                              } finally {
+                                setPricingBusy(false);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] font-medium hover:bg-[var(--surface-subtle)] disabled:opacity-40 cursor-pointer"
+                            title="Fetch latest model pricing catalog from models.dev"
+                          >
+                            <RefreshCw className={`h-3 w-3 ${pricingBusy ? 'animate-spin' : ''}`} />
+                            Sync Live Prices
+                          </button>
+                          <button
+                            type="button"
+                            disabled={pricingBusy}
+                            onClick={async () => {
+                              setPricingBusy(true);
+                              setStatusMsg(null);
+                              try {
+                                await api.resetPricing();
+                                setEditingPriceModelId(null);
+                                setStatusMsg({
+                                  kind: 'ok',
+                                  text: 'Restored default shipped pricing table (~/.tiamat/pricing.json).',
+                                });
+                                onChanged();
+                              } catch (err) {
+                                setStatusMsg({
+                                  kind: 'err',
+                                  text: err instanceof Error ? err.message : String(err),
+                                });
+                              } finally {
+                                setPricingBusy(false);
+                              }
+                            }}
+                            className="rounded-lg border border-[var(--border)] px-2 py-1 text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink)] disabled:opacity-40 cursor-pointer"
+                            title="Restore premade default pricing file"
+                          >
+                            Reset Defaults
+                          </button>
+                        </div>
+                      </div>
+
+                      {selected.models.length > 6 && (
+                        <input
+                          type="text"
+                          value={modelFilter}
+                          onChange={(e) => setModelFilter(e.target.value)}
+                          placeholder="Filter models to edit pricing…"
+                          className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs focus:outline-none focus:border-[var(--ink)]"
+                        />
+                      )}
+
+                      <div className="max-h-60 overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] divide-y divide-[var(--border)]/60">
+                        {filteredModels.map((m) => {
+                          const isEditing = editingPriceModelId === m.id;
+                          const hasRate = (m.input_cost_per_1m ?? 0) > 0 || (m.output_cost_per_1m ?? 0) > 0;
+                          return (
+                            <div key={m.id} className="px-3 py-2 text-xs">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span className="font-mono text-[11px] truncate" title={m.id}>
+                                    {m.id}
+                                  </span>
+                                  {m.custom_price && (
+                                    <span className="shrink-0 rounded bg-sky-500/15 px-1.5 py-0.2 text-[9px] font-medium text-sky-600 dark:text-sky-300">
+                                      custom
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <span className="font-mono text-[10px] text-[var(--ink-muted)]">
+                                    {hasRate || m.custom_price
+                                      ? `In ${fmtRate(m.input_cost_per_1m)} · Out ${fmtRate(m.output_cost_per_1m)}`
+                                      : 'Free / unset'}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (isEditing) {
+                                        setEditingPriceModelId(null);
+                                      } else {
+                                        setEditingPriceModelId(m.id);
+                                        setPriceInDraft(String(m.input_cost_per_1m ?? 0));
+                                        setPriceCachedDraft(String(m.cached_input_cost_per_1m ?? 0));
+                                        setPriceOutDraft(String(m.output_cost_per_1m ?? 0));
+                                      }
+                                    }}
+                                    className="rounded-md border border-[var(--border)] px-2 py-0.5 text-[10px] text-[var(--ink-muted)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)] cursor-pointer"
+                                  >
+                                    {isEditing ? 'Cancel' : 'Edit'}
+                                  </button>
+                                </div>
+                              </div>
+                              {isEditing && (
+                                <div className="mt-2 flex flex-wrap items-end gap-2 rounded-lg bg-[var(--bg)] p-2 border border-[var(--border)]">
+                                  <label className="flex flex-col gap-0.5 text-[10px] text-[var(--ink-muted)]">
+                                    <span>Input $/1M</span>
+                                    <input
+                                      type="number"
+                                      step="any"
+                                      min="0"
+                                      value={priceInDraft}
+                                      onChange={(e) => setPriceInDraft(e.target.value)}
+                                      className="w-24 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 font-mono text-[11px] text-[var(--ink)] focus:outline-none"
+                                    />
+                                  </label>
+                                  <label className="flex flex-col gap-0.5 text-[10px] text-[var(--ink-muted)]">
+                                    <span>Cached $/1M</span>
+                                    <input
+                                      type="number"
+                                      step="any"
+                                      min="0"
+                                      value={priceCachedDraft}
+                                      onChange={(e) => setPriceCachedDraft(e.target.value)}
+                                      className="w-24 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 font-mono text-[11px] text-[var(--ink)] focus:outline-none"
+                                    />
+                                  </label>
+                                  <label className="flex flex-col gap-0.5 text-[10px] text-[var(--ink-muted)]">
+                                    <span>Output $/1M</span>
+                                    <input
+                                      type="number"
+                                      step="any"
+                                      min="0"
+                                      value={priceOutDraft}
+                                      onChange={(e) => setPriceOutDraft(e.target.value)}
+                                      className="w-24 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 font-mono text-[11px] text-[var(--ink)] focus:outline-none"
+                                    />
+                                  </label>
+                                  <button
+                                    type="button"
+                                    disabled={pricingBusy}
+                                    onClick={async () => {
+                                      setPricingBusy(true);
+                                      setStatusMsg(null);
+                                      try {
+                                        await api.updateProviderModelPricing(selected.name, {
+                                          model_id: m.id,
+                                          input_cost_per_1m: Math.max(0, Number(priceInDraft) || 0),
+                                          cached_input_cost_per_1m: Math.max(0, Number(priceCachedDraft) || 0),
+                                          output_cost_per_1m: Math.max(0, Number(priceOutDraft) || 0),
+                                        });
+                                        setEditingPriceModelId(null);
+                                        setStatusMsg({ kind: 'ok', text: `Saved custom pricing for ${m.id}.` });
+                                        onChanged();
+                                      } catch (err) {
+                                        setStatusMsg({
+                                          kind: 'err',
+                                          text: err instanceof Error ? err.message : String(err),
+                                        });
+                                      } finally {
+                                        setPricingBusy(false);
+                                      }
+                                    }}
+                                    className="rounded-lg bg-[var(--ink)] px-3 py-1 text-[11px] font-medium text-[var(--bg)] hover:opacity-90 disabled:opacity-40 cursor-pointer"
+                                  >
+                                    Save
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <p className="text-[10px] text-[var(--ink-muted)]">
+                        Pricing is stored in <code>~/.tiamat/pricing.json</code> and applies to new turns &amp; Swarm workers.
+                      </p>
                     </div>
-                    <div className="max-h-44 overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2.5 flex flex-wrap gap-1.5">
-                      {selected.models.map((m) => (
-                        <span
-                          key={m.id}
-                          className="rounded-lg bg-[var(--surface-subtle)] px-2 py-1 font-mono text-[11px] text-[var(--ink)]"
-                        >
-                          {m.id}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                )}
+                  );
+                })()}
               </form>
             </div>
           )}

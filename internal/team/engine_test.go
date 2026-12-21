@@ -86,10 +86,10 @@ func TestTeamLeaderAndLeaderlessModes(t *testing.T) {
 	}
 	reg, _ := provider.NewRegistry(cfg)
 
-	var handoffs int
+	var handoffs atomic.Int32
 	eng, err := NewEngine(dir, st, bm, reg, func(sessionID, eventType string, data any) {
 		if eventType == "team_handoff" {
-			handoffs++
+			handoffs.Add(1)
 		}
 	})
 	if err != nil {
@@ -145,7 +145,7 @@ func TestTeamLeaderAndLeaderlessModes(t *testing.T) {
 	if len(msgs) != 3 {
 		t.Fatalf("expected 3 leaderless turns, got %d", len(msgs))
 	}
-	if handoffs < 4 {
-		t.Fatalf("expected >=4 team_handoff events across both modes, got %d", handoffs)
+	if handoffs.Load() < 4 {
+		t.Fatalf("expected >=4 team_handoff events across both modes, got %d", handoffs.Load())
 	}
 }

@@ -48,6 +48,7 @@ export interface BotConfig {
     eyes?: AvatarEyes | string;
   };
   mcp_allowlist?: string[];
+  builtin_allowlist?: string[];
   swarm_allowed_models?: string[];
   discord?: {
     enabled?: boolean;
@@ -99,6 +100,7 @@ export interface Session {
   title: string;
   workspace_dir?: string;
   parent_session_id?: string;
+  cost_reset_at?: string;
   created_at: string;
   updated_at: string;
   remote_id?: string;
@@ -152,7 +154,15 @@ export interface ProviderConfig {
   has_key: boolean;
   enabled: boolean;
   configured: boolean;
-  models: { id: string; name?: string; context_window?: number }[];
+  models: {
+    id: string;
+    name?: string;
+    context_window?: number;
+    input_cost_per_1m?: number;
+    output_cost_per_1m?: number;
+    cached_input_cost_per_1m?: number;
+    custom_price?: boolean;
+  }[];
 }
 
 export interface PendingApproval {

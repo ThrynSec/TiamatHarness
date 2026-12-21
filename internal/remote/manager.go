@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"tiamat-harness/internal/secrets"
 )
 
 const sessionCookieName = "tiamat_session"
@@ -76,6 +78,7 @@ type Manager struct {
 }
 
 func NewManager(homeDir string) (*Manager, error) {
+	secrets.Init(homeDir)
 	noRedirect := func(_ *http.Request, _ []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
@@ -110,12 +113,23 @@ func (m *Manager) load() error {
 	defer m.mu.Unlock()
 	m.servers = make(map[string]Server, len(list))
 	m.order = make([]string, 0, len(list))
+	hadPlaintext := false
 	for _, s := range list {
 		if s.ID == "" {
 			continue
 		}
+		if s.SessionCookie != "" {
+			if !secrets.IsEncrypted(s.SessionCookie) {
+				hadPlaintext = true
+			} else if dec, decErr := secrets.Decrypt(s.SessionCookie); decErr == nil {
+				s.SessionCookie = dec
+			}
+		}
 		m.servers[s.ID] = s
 		m.order = append(m.order, s.ID)
+	}
+	if hadPlaintext {
+		_ = m.saveLocked()
 	}
 	return nil
 }
@@ -127,6 +141,13 @@ func (m *Manager) saveLocked() error {
 	list := make([]Server, 0, len(m.order))
 	for _, id := range m.order {
 		if s, ok := m.servers[id]; ok {
+			if s.SessionCookie != "" {
+				enc, err := secrets.Encrypt(s.SessionCookie)
+				if err != nil {
+					return fmt.Errorf("encrypt remote session cookie for %s: %w", s.ID, err)
+				}
+				s.SessionCookie = enc
+			}
 			list = append(list, s)
 		}
 	}

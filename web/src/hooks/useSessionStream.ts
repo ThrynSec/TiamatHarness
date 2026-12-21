@@ -199,6 +199,8 @@ export function useSessionStream(
         const data = JSON.parse((e as MessageEvent).data) as { error: string };
         setStreamError(data.error);
         setIsStreaming(false);
+        setLiveSegments([]);
+        qc.invalidateQueries({ queryKey: ['session', activeRemoteId, activeSessionId] });
       }
     });
 

@@ -261,6 +261,9 @@ func (s *Server) registerRemoteRoutes(r chi.Router) {
 	r.Post("/remotes/{remoteID}/sessions/{sid}/fork", func(w http.ResponseWriter, req *http.Request) {
 		s.proxyRemote(w, req, "/api/sessions/"+url.PathEscape(chi.URLParam(req, "sid"))+"/fork")
 	})
+	r.Post("/remotes/{remoteID}/sessions/{sid}/cost-reset", func(w http.ResponseWriter, req *http.Request) {
+		s.proxyRemote(w, req, "/api/sessions/"+url.PathEscape(chi.URLParam(req, "sid"))+"/cost-reset")
+	})
 	r.Get("/remotes/{remoteID}/sessions/{sid}/stream", s.handleRemoteStream)
 	r.Get("/remotes/{remoteID}/sessions/{sid}/traces", func(w http.ResponseWriter, req *http.Request) {
 		s.proxyRemote(w, req, "/api/sessions/"+url.PathEscape(chi.URLParam(req, "sid"))+"/traces")

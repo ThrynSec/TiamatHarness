@@ -1,0 +1,88 @@
+{
+  "updated_at": "2026-12-21",
+  "notes": "Prices in USD per 1,000,000 tokens. Edit this file or use Settings -> API Providers to customize model pricing.",
+  "providers": {
+    "openai": {
+      "gpt-5": { "input_per_1m": 1.25, "output_per_1m": 10.0, "cached_input_per_1m": 0.125 },
+      "gpt-5-mini": { "input_per_1m": 0.25, "output_per_1m": 2.0, "cached_input_per_1m": 0.025 },
+      "gpt-5-nano": { "input_per_1m": 0.05, "output_per_1m": 0.4, "cached_input_per_1m": 0.005 },
+      "gpt-4.1": { "input_per_1m": 2.0, "output_per_1m": 8.0, "cached_input_per_1m": 0.5 },
+      "gpt-4.1-mini": { "input_per_1m": 0.4, "output_per_1m": 1.6, "cached_input_per_1m": 0.1 },
+      "gpt-4.1-nano": { "input_per_1m": 0.1, "output_per_1m": 0.4, "cached_input_per_1m": 0.025 },
+      "gpt-4o": { "input_per_1m": 2.5, "output_per_1m": 10.0, "cached_input_per_1m": 1.25 },
+      "gpt-4o-mini": { "input_per_1m": 0.15, "output_per_1m": 0.6, "cached_input_per_1m": 0.075 },
+      "o3": { "input_per_1m": 2.0, "output_per_1m": 8.0, "cached_input_per_1m": 0.5 },
+      "o3-pro": { "input_per_1m": 20.0, "output_per_1m": 80.0, "cached_input_per_1m": 5.0 },
+      "o3-mini": { "input_per_1m": 1.1, "output_per_1m": 4.4, "cached_input_per_1m": 0.55 },
+      "o4-mini": { "input_per_1m": 1.1, "output_per_1m": 4.4, "cached_input_per_1m": 0.275 },
+      "o1": { "input_per_1m": 15.0, "output_per_1m": 60.0, "cached_input_per_1m": 7.5 },
+      "o1-mini": { "input_per_1m": 1.1, "output_per_1m": 4.4, "cached_input_per_1m": 0.55 }
+    },
+    "anthropic": {
+      "claude-opus-4-6": { "input_per_1m": 5.0, "output_per_1m": 25.0, "cached_input_per_1m": 0.5 },
+      "claude-opus-4-5": { "input_per_1m": 5.0, "output_per_1m": 25.0, "cached_input_per_1m": 0.5 },
+      "claude-opus-4-1": { "input_per_1m": 15.0, "output_per_1m": 75.0, "cached_input_per_1m": 1.5 },
+      "claude-opus-4": { "input_per_1m": 15.0, "output_per_1m": 75.0, "cached_input_per_1m": 1.5 },
+      "claude-sonnet-4-6": { "input_per_1m": 3.0, "output_per_1m": 15.0, "cached_input_per_1m": 0.3 },
+      "claude-sonnet-4-5": { "input_per_1m": 3.0, "output_per_1m": 15.0, "cached_input_per_1m": 0.3 },
+      "claude-sonnet-4": { "input_per_1m": 3.0, "output_per_1m": 15.0, "cached_input_per_1m": 0.3 },
+      "claude-3-7-sonnet": { "input_per_1m": 3.0, "output_per_1m": 15.0, "cached_input_per_1m": 0.3 },
+      "claude-3-5-sonnet": { "input_per_1m": 3.0, "output_per_1m": 15.0, "cached_input_per_1m": 0.3 },
+      "claude-haiku-4-5": { "input_per_1m": 1.0, "output_per_1m": 5.0, "cached_input_per_1m": 0.1 },
+      "claude-3-5-haiku": { "input_per_1m": 0.8, "output_per_1m": 4.0, "cached_input_per_1m": 0.08 }
+    },
+    "google": {
+      "gemini-3": { "input_per_1m": 2.0, "output_per_1m": 12.0, "cached_input_per_1m": 0.2 },
+      "gemini-2.5-pro": { "input_per_1m": 1.25, "output_per_1m": 10.0, "cached_input_per_1m": 0.3125 },
+      "gemini-2.5-flash": { "input_per_1m": 0.3, "output_per_1m": 2.5, "cached_input_per_1m": 0.075 },
+      "gemini-2.5-flash-lite": { "input_per_1m": 0.1, "output_per_1m": 0.4, "cached_input_per_1m": 0.025 },
+      "gemini-2.0-flash": { "input_per_1m": 0.1, "output_per_1m": 0.4, "cached_input_per_1m": 0.025 },
+      "gemini-2.0-flash-lite": { "input_per_1m": 0.075, "output_per_1m": 0.3, "cached_input_per_1m": 0.02 },
+      "gemini-1.5-pro": { "input_per_1m": 1.25, "output_per_1m": 5.0, "cached_input_per_1m": 0.3125 },
+      "gemini-1.5-flash": { "input_per_1m": 0.075, "output_per_1m": 0.3, "cached_input_per_1m": 0.01875 }
+    },
+    "qwencloud-payg": {
+      "qwen3-max": { "input_per_1m": 1.6, "output_per_1m": 6.4, "cached_input_per_1m": 0.32 },
+      "qwen-max": { "input_per_1m": 1.6, "output_per_1m": 6.4, "cached_input_per_1m": 0.32 },
+      "qwen3.5-plus": { "input_per_1m": 0.4, "output_per_1m": 1.2, "cached_input_per_1m": 0.08 },
+      "qwen3-plus": { "input_per_1m": 0.4, "output_per_1m": 1.2, "cached_input_per_1m": 0.08 },
+      "qwen-plus": { "input_per_1m": 0.4, "output_per_1m": 1.2, "cached_input_per_1m": 0.08 },
+      "qwen-turbo": { "input_per_1m": 0.05, "output_per_1m": 0.2, "cached_input_per_1m": 0.01 },
+      "qwen-flash": { "input_per_1m": 0.05, "output_per_1m": 0.2, "cached_input_per_1m": 0.01 },
+      "qwen3-coder-plus": { "input_per_1m": 1.0, "output_per_1m": 5.0, "cached_input_per_1m": 0.2 },
+      "qwen3-coder-flash": { "input_per_1m": 0.3, "output_per_1m": 1.5, "cached_input_per_1m": 0.06 },
+      "qwq-plus": { "input_per_1m": 0.8, "output_per_1m": 2.4, "cached_input_per_1m": 0.16 },
+      "qwen3-235b": { "input_per_1m": 0.7, "output_per_1m": 2.8, "cached_input_per_1m": 0.14 },
+      "qwen3-32b": { "input_per_1m": 0.2, "output_per_1m": 0.6, "cached_input_per_1m": 0.04 }
+    },
+    "qwencloud-token": {
+      "*": { "input_per_1m": 0.0, "output_per_1m": 0.0, "cached_input_per_1m": 0.0 }
+    },
+    "mistral": {
+      "mistral-large": { "input_per_1m": 2.0, "output_per_1m": 6.0, "cached_input_per_1m": 0.5 },
+      "mistral-medium": { "input_per_1m": 0.4, "output_per_1m": 2.0, "cached_input_per_1m": 0.1 },
+      "mistral-small": { "input_per_1m": 0.1, "output_per_1m": 0.3, "cached_input_per_1m": 0.025 },
+      "codestral": { "input_per_1m": 0.3, "output_per_1m": 0.9, "cached_input_per_1m": 0.075 },
+      "devstral-medium": { "input_per_1m": 0.4, "output_per_1m": 2.0, "cached_input_per_1m": 0.1 },
+      "devstral-small": { "input_per_1m": 0.1, "output_per_1m": 0.3, "cached_input_per_1m": 0.025 },
+      "devstral": { "input_per_1m": 0.1, "output_per_1m": 0.3, "cached_input_per_1m": 0.025 },
+      "magistral-medium": { "input_per_1m": 2.0, "output_per_1m": 5.0, "cached_input_per_1m": 0.5 },
+      "magistral-small": { "input_per_1m": 0.5, "output_per_1m": 1.5, "cached_input_per_1m": 0.125 },
+      "ministral-8b": { "input_per_1m": 0.1, "output_per_1m": 0.1, "cached_input_per_1m": 0.025 },
+      "ministral-3b": { "input_per_1m": 0.04, "output_per_1m": 0.04, "cached_input_per_1m": 0.01 },
+      "pixtral-large": { "input_per_1m": 2.0, "output_per_1m": 6.0, "cached_input_per_1m": 0.5 }
+    },
+    "zai": {
+      "glm-4.5": { "input_per_1m": 0.6, "output_per_1m": 2.2, "cached_input_per_1m": 0.11 },
+      "glm-4.5-air": { "input_per_1m": 0.2, "output_per_1m": 1.1, "cached_input_per_1m": 0.03 },
+      "glm-4.5-flash": { "input_per_1m": 0.0, "output_per_1m": 0.0, "cached_input_per_1m": 0.0 },
+      "glm-4-plus": { "input_per_1m": 0.7, "output_per_1m": 0.7, "cached_input_per_1m": 0.14 },
+      "glm-4-air": { "input_per_1m": 0.14, "output_per_1m": 0.14, "cached_input_per_1m": 0.03 },
+      "glm-4-flash": { "input_per_1m": 0.0, "output_per_1m": 0.0, "cached_input_per_1m": 0.0 },
+      "glm-z1": { "input_per_1m": 0.5, "output_per_1m": 2.0, "cached_input_per_1m": 0.1 }
+    },
+    "local": {
+      "*": { "input_per_1m": 0.0, "output_per_1m": 0.0, "cached_input_per_1m": 0.0 }
+    }
+  }
+}

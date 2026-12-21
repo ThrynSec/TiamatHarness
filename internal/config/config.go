@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 
 	"gopkg.in/yaml.v3"
+
+	"tiamat-harness/internal/secrets"
 )
 
 // Config represents the global ~/.tiamat/config.yaml configuration.
@@ -80,11 +82,13 @@ func (p ProviderConfig) IsConfigured() bool {
 }
 
 type ModelConfig struct {
-	ID              string  `yaml:"id" json:"id"`
-	Name            string  `yaml:"name,omitempty" json:"name,omitempty"`
-	ContextWindow   int     `yaml:"context_window,omitempty" json:"context_window,omitempty"`
-	InputCostPer1M  float64 `yaml:"input_cost_per_1m,omitempty" json:"input_cost_per_1m,omitempty"`
-	OutputCostPer1M float64 `yaml:"output_cost_per_1m,omitempty" json:"output_cost_per_1m,omitempty"`
+	ID                   string  `yaml:"id" json:"id"`
+	Name                 string  `yaml:"name,omitempty" json:"name,omitempty"`
+	ContextWindow        int     `yaml:"context_window,omitempty" json:"context_window,omitempty"`
+	InputCostPer1M       float64 `yaml:"input_cost_per_1m,omitempty" json:"input_cost_per_1m,omitempty"`
+	OutputCostPer1M      float64 `yaml:"output_cost_per_1m,omitempty" json:"output_cost_per_1m,omitempty"`
+	CachedInputCostPer1M float64 `yaml:"cached_input_cost_per_1m,omitempty" json:"cached_input_cost_per_1m,omitempty"`
+	CustomPrice          bool    `yaml:"custom_price,omitempty" json:"custom_price,omitempty"`
 }
 
 type MCPServerConfig struct {
@@ -173,6 +177,14 @@ func PresetProviders() []ProviderConfig {
 			BaseURL:     "http://127.0.0.1:11434/v1",
 			RequiresKey: boolPtr(false),
 		},
+		{
+			Name:        "other",
+			DisplayName: "Other (Custom)",
+			Protocol:    "openai",
+			BaseURL:     "",
+			APIKeyEnv:   "CUSTOM_API_KEY",
+			RequiresKey: boolPtr(false),
+		},
 	}
 }
 
@@ -254,6 +266,7 @@ func Load(homeDir string) (*Config, error) {
 	if err := EnsureWorkspace(homeDir); err != nil {
 		return nil, err
 	}
+	secrets.Init(homeDir)
 
 	cfgPath := filepath.Join(homeDir, "config.yaml")
 	data, err := os.ReadFile(cfgPath)
@@ -287,21 +300,117 @@ func Load(homeDir string) (*Config, error) {
 		cfg.Defaults.MaxToolIterations = 30
 	}
 	cfg.EnsurePresetProviders()
+
+	// Decrypt at-rest secrets into memory and auto-migrate legacy plaintext keys on disk.
+	hadPlaintext := false
+	for i := range cfg.Providers {
+		if raw := cfg.Providers[i].APIKey; raw != "" {
+			if !secrets.IsEncrypted(raw) {
+				hadPlaintext = true
+			} else if dec, decErr := secrets.Decrypt(raw); decErr == nil {
+				cfg.Providers[i].APIKey = dec
+			}
+		}
+	}
+	for name, srv := range cfg.MCPServers {
+		for k, v := range srv.Env {
+			if v == "" {
+				continue
+			}
+			if !secrets.IsEncrypted(v) {
+				hadPlaintext = true
+			} else if dec, decErr := secrets.Decrypt(v); decErr == nil {
+				srv.Env[k] = dec
+			}
+		}
+		for k, v := range srv.Headers {
+			if v == "" {
+				continue
+			}
+			if !secrets.IsEncrypted(v) {
+				hadPlaintext = true
+			} else if dec, decErr := secrets.Decrypt(v); decErr == nil {
+				srv.Headers[k] = dec
+			}
+		}
+		cfg.MCPServers[name] = srv
+	}
+	if hadPlaintext {
+		_ = Save(cfg)
+	}
 	return cfg, nil
 }
 
-// Save writes cfg to <HomeDir>/config.yaml.
+// Save writes cfg to <HomeDir>/config.yaml with all inline API keys and MCP credentials encrypted at rest.
 func Save(cfg *Config) error {
 	if err := EnsureWorkspace(cfg.HomeDir); err != nil {
 		return err
 	}
-	data, err := yaml.Marshal(cfg)
+	secrets.Init(cfg.HomeDir)
+
+	diskCfg := *cfg
+	if len(cfg.Providers) > 0 {
+		diskCfg.Providers = make([]ProviderConfig, len(cfg.Providers))
+		for i, p := range cfg.Providers {
+			if p.APIKey != "" {
+				enc, err := secrets.Encrypt(p.APIKey)
+				if err != nil {
+					return fmt.Errorf("encrypt api_key for provider %s: %w", p.Name, err)
+				}
+				p.APIKey = enc
+			}
+			diskCfg.Providers[i] = p
+		}
+	}
+	if len(cfg.MCPServers) > 0 {
+		diskCfg.MCPServers = make(map[string]MCPServerConfig, len(cfg.MCPServers))
+		for name, srv := range cfg.MCPServers {
+			if len(srv.Env) > 0 {
+				encEnv := make(map[string]string, len(srv.Env))
+				for k, v := range srv.Env {
+					if v != "" {
+						enc, err := secrets.Encrypt(v)
+						if err != nil {
+							return fmt.Errorf("encrypt mcp env %s.%s: %w", name, k, err)
+						}
+						encEnv[k] = enc
+					} else {
+						encEnv[k] = v
+					}
+				}
+				srv.Env = encEnv
+			}
+			if len(srv.Headers) > 0 {
+				encHeaders := make(map[string]string, len(srv.Headers))
+				for k, v := range srv.Headers {
+					if v != "" {
+						enc, err := secrets.Encrypt(v)
+						if err != nil {
+							return fmt.Errorf("encrypt mcp header %s.%s: %w", name, k, err)
+						}
+						encHeaders[k] = enc
+					} else {
+						encHeaders[k] = v
+					}
+				}
+				srv.Headers = encHeaders
+			}
+			diskCfg.MCPServers[name] = srv
+		}
+	}
+
+	data, err := yaml.Marshal(&diskCfg)
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
 	cfgPath := filepath.Join(cfg.HomeDir, "config.yaml")
-	if err := os.WriteFile(cfgPath, data, 0o600); err != nil {
+	tmpPath := cfgPath + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
 		return fmt.Errorf("write config %s: %w", cfgPath, err)
+	}
+	if err := os.Rename(tmpPath, cfgPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("replace config %s: %w", cfgPath, err)
 	}
 	return nil
 }

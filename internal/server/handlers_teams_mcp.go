@@ -9,6 +9,7 @@ import (
 	"strings"
 	"tiamat-harness/internal/config"
 	"tiamat-harness/internal/harness"
+	"tiamat-harness/internal/mcp"
 	"tiamat-harness/internal/provider"
 	"tiamat-harness/internal/store"
 	"tiamat-harness/internal/team"
@@ -18,10 +19,14 @@ var validMCPServerName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$`)
 
 func (s *Server) handleListMCPServers(w http.ResponseWriter, r *http.Request) {
 	if s.mcp == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"servers": []any{}})
+		writeJSON(w, http.StatusOK, map[string]any{"servers": []any{}, "user_permissions": map[string]bool{}})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"servers": s.mcp.ListServers()})
+	u, _ := currentUser(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"servers":          s.mcp.ListServers(),
+		"user_permissions": s.effectiveUserMCPPermissions(u.ID, u.Role),
+	})
 }
 
 func (s *Server) handleUpsertMCPServer(w http.ResponseWriter, r *http.Request) {
@@ -121,11 +126,18 @@ func (s *Server) handleDeleteMCPServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := chi.URLParam(r, "name")
-	s.mcp.RemoveServer(name)
 	if s.cfg.MCPServers != nil {
-		delete(s.cfg.MCPServers, name)
-		_ = config.Save(s.cfg)
+		prev, existed := s.cfg.MCPServers[name]
+		if existed {
+			delete(s.cfg.MCPServers, name)
+			if err := config.Save(s.cfg); err != nil {
+				s.cfg.MCPServers[name] = prev
+				writeError(w, http.StatusInternalServerError, "failed to persist MCP server deletion: "+err.Error())
+				return
+			}
+		}
 	}
+	s.mcp.RemoveServer(name)
 	writeJSON(w, http.StatusOK, map[string]any{"servers": s.mcp.ListServers()})
 }
 
@@ -135,7 +147,11 @@ func (s *Server) handleListMCPTools(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	botID := r.URL.Query().Get("bot_id")
-	tools := s.mcp.ListTools(botID)
+	ctx := r.Context()
+	if u, ok := currentUser(ctx); ok {
+		ctx = mcp.WithUserContext(ctx, u.ID, u.Role)
+	}
+	tools := s.mcp.ListToolsForContext(ctx, botID)
 	if tools == nil {
 		tools = []provider.ToolDefinition{}
 	}

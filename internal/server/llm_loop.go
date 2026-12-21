@@ -21,6 +21,22 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 	if req.ExecutionMode != "" {
 		ctx = mcp.WithExecutionMode(ctx, req.ExecutionMode)
 	}
+	actorUserID, actorRole := req.CallerUserID, req.CallerRole
+	if actorUserID == "" {
+		if sess.UserID != "" && sess.UserID != superadminUser.ID && s.store != nil {
+			if u, err := s.store.GetUserByID(ctx, sess.UserID); err == nil {
+				actorUserID = u.ID
+				actorRole = u.Role
+			} else {
+				actorUserID = sess.UserID
+				actorRole = "user"
+			}
+		} else {
+			actorUserID = superadminUser.ID
+			actorRole = superadminUser.Role
+		}
+	}
+	ctx = mcp.WithUserContext(ctx, actorUserID, actorRole)
 	if sess.Kind == "discord" {
 		ctx = mcp.WithChannelActor(ctx, "discord", req.AuthorName)
 	}
@@ -38,11 +54,16 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 				return
 			}
 			s.hub.Publish(sess.ID, Event{Type: "error", Data: map[string]any{"error": err.Error()}})
+			return
+		}
+		if len(req.RegenerateOldIDs) > 0 {
+			_ = s.store.DeleteMessagesByIDs(context.Background(), sess.ID, req.RegenerateOldIDs)
 		}
 		return
 	}
 
 	botID := sess.BotID
+	pendingRegenerateAfter := req.RegenerateAfterMsgID
 	emitAvatar := func(state string) {
 		s.hub.Publish(sess.ID, Event{
 			Type: "avatar_state",
@@ -50,7 +71,8 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 		})
 	}
 	emitCancelled := func(partialContent, partialReasoning string) {
-		if strings.TrimSpace(partialContent) != "" || strings.TrimSpace(partialReasoning) != "" {
+		// D04: If regenerating and we haven't committed a new reply yet, preserve the old reply untouched.
+		if pendingRegenerateAfter == "" && (strings.TrimSpace(partialContent) != "" || strings.TrimSpace(partialReasoning) != "") {
 			_, _ = s.store.AppendMessage(context.Background(), store.Message{
 				SessionID:  sess.ID,
 				Role:       "assistant",
@@ -72,7 +94,7 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 
 	var tools []provider.ToolDefinition
 	if s.mcp != nil {
-		rawTools := s.mcp.ListTools(botID)
+		rawTools := s.mcp.ListToolsForContext(ctx, botID)
 		if sess.Kind == "heartbeat" {
 			// V-10: Headless cron heartbeats cannot invoke run_python or self-modify HEARTBEAT.md.
 			for _, t := range rawTools {
@@ -132,6 +154,15 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 			emitAvatar("error")
 			s.hub.Publish(sess.ID, Event{Type: "error", Data: map[string]any{"error": err.Error()}})
 			return
+		}
+		// While regenerating before the first replacement message is committed, exclude old trailing messages from LLM input.
+		if pendingRegenerateAfter != "" {
+			for idx, m := range history {
+				if m.ID == pendingRegenerateAfter {
+					history = history[:idx+1]
+					break
+				}
+			}
 		}
 
 		chatMsgs := make([]provider.Message, 0, len(history))
@@ -285,14 +316,23 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 			}
 		}
 
-		saved, err := s.store.AppendMessage(ctx, store.Message{
+		newAssistantMsg := store.Message{
 			SessionID:     sess.ID,
 			Role:          "assistant",
 			AuthorName:    botID,
 			Content:       contentBuf.String(),
 			Reasoning:     reasoningBuf.String(),
 			ToolCallsJSON: tcJSON,
-		})
+		}
+		var saved store.Message
+		if pendingRegenerateAfter != "" {
+			saved, err = s.store.ReplaceMessagesAfter(ctx, sess.ID, pendingRegenerateAfter, newAssistantMsg)
+			if err == nil {
+				pendingRegenerateAfter = ""
+			}
+		} else {
+			saved, err = s.store.AppendMessage(ctx, newAssistantMsg)
+		}
 		if err != nil {
 			emitAvatar("error")
 			s.hub.Publish(sess.ID, Event{Type: "error", Data: map[string]any{"error": err.Error()}})

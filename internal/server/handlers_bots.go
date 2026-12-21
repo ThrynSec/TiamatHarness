@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"tiamat-harness/internal/bot"
+	"tiamat-harness/internal/config"
 	"tiamat-harness/internal/store"
 )
 
@@ -108,6 +109,75 @@ func (s *Server) handleUpdateBotSwarmModels(w http.ResponseWriter, r *http.Reque
 	}
 	cfg := rt.Snapshot().Config
 	cfg.SwarmAllowedModels = clean
+	yamlBytes, err := yaml.Marshal(cfg)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	updatedRT, err := s.bots.UpdateFile(id, "bot.yaml", string(yamlBytes))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, updatedRT.Snapshot())
+}
+
+func (s *Server) handleUpdateBotSettings(w http.ResponseWriter, r *http.Request) {
+	if s.bots == nil {
+		writeError(w, http.StatusServiceUnavailable, "bot manager unavailable")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	rt, ok := s.bots.Get(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "bot not found")
+		return
+	}
+	u, _ := currentUser(r.Context())
+	if !s.canManageBot(u, rt.Snapshot()) {
+		writeError(w, http.StatusForbidden, "only the bot owner or superadmin can update bot settings")
+		return
+	}
+	var body struct {
+		Name       *string              `json:"name"`
+		Avatar     *config.AvatarConfig `json:"avatar"`
+		Visibility *string              `json:"visibility"`
+		SharedWith *[]string            `json:"shared_with"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	cfg := rt.Snapshot().Config
+	if body.Name != nil {
+		trimmed := strings.TrimSpace(*body.Name)
+		if trimmed != "" {
+			cfg.Name = trimmed
+		}
+	}
+	if body.Avatar != nil {
+		cfg.Avatar = *body.Avatar
+	}
+	if body.Visibility != nil {
+		v := strings.ToLower(strings.TrimSpace(*body.Visibility))
+		if v != "private" && v != "public" && v != "shared" {
+			writeError(w, http.StatusBadRequest, "visibility must be private, public, or shared")
+			return
+		}
+		cfg.Visibility = v
+	}
+	if body.SharedWith != nil {
+		seen := make(map[string]bool)
+		var clean []string
+		for _, uid := range *body.SharedWith {
+			uid = strings.TrimSpace(uid)
+			if uid != "" && !seen[uid] {
+				seen[uid] = true
+				clean = append(clean, uid)
+			}
+		}
+		cfg.SharedWith = clean
+	}
 	yamlBytes, err := yaml.Marshal(cfg)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

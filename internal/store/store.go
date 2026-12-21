@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,17 +20,18 @@ type Store struct {
 }
 
 type Session struct {
-	ID              string    `json:"id"`
-	Kind            string    `json:"kind"` // 'bot_chat' | 'heartbeat' | 'discord' | 'team'
-	BotID           string    `json:"bot_id,omitempty"`
-	TeamID          string    `json:"team_id,omitempty"`
-	UserID          string    `json:"user_id,omitempty"`
-	ExternalID      string    `json:"external_id,omitempty"`
-	Title           string    `json:"title"`
-	WorkspaceDir    string    `json:"workspace_dir,omitempty"`
-	ParentSessionID string    `json:"parent_session_id,omitempty"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	ID              string     `json:"id"`
+	Kind            string     `json:"kind"` // 'bot_chat' | 'heartbeat' | 'discord' | 'team'
+	BotID           string     `json:"bot_id,omitempty"`
+	TeamID          string     `json:"team_id,omitempty"`
+	UserID          string     `json:"user_id,omitempty"`
+	ExternalID      string     `json:"external_id,omitempty"`
+	Title           string     `json:"title"`
+	WorkspaceDir    string     `json:"workspace_dir,omitempty"`
+	ParentSessionID string     `json:"parent_session_id,omitempty"`
+	CostResetAt     *time.Time `json:"cost_reset_at,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
 }
 
 type User struct {
@@ -169,6 +172,20 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
     expires_at DATETIME NOT NULL,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS user_preferences (
+    user_id TEXT PRIMARY KEY,
+    favorite_models_json TEXT NOT NULL DEFAULT '[]',
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS user_mcp_permissions (
+    user_id TEXT NOT NULL,
+    server_name TEXT NOT NULL,
+    allowed INTEGER NOT NULL,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, server_name)
+);
 `
 
 // Open initializes SQLite in WAL mode with foreign keys enabled and runs schema migrations.
@@ -200,6 +217,7 @@ func Open(path string) (*Store, error) {
 	// Safe idempotent migrations for existing databases.
 	_, _ = db.Exec(`ALTER TABLE sessions ADD COLUMN workspace_dir TEXT;`)
 	_, _ = db.Exec(`ALTER TABLE sessions ADD COLUMN user_id TEXT;`)
+	_, _ = db.Exec(`ALTER TABLE sessions ADD COLUMN cost_reset_at DATETIME;`)
 	_, _ = db.Exec(`ALTER TABLE messages ADD COLUMN attachments_json TEXT;`)
 
 	return &Store{db: db}, nil
@@ -246,13 +264,18 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error
 func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, kind, COALESCE(bot_id,''), COALESCE(team_id,''), COALESCE(user_id,''), COALESCE(external_id,''),
-		       COALESCE(title,''), COALESCE(workspace_dir,''), COALESCE(parent_session_id,''), created_at, updated_at
+		       COALESCE(title,''), COALESCE(workspace_dir,''), COALESCE(parent_session_id,''), cost_reset_at, created_at, updated_at
 		FROM sessions WHERE id = ?
 	`, id)
 	var sess Session
+	var costReset sql.NullTime
 	if err := row.Scan(&sess.ID, &sess.Kind, &sess.BotID, &sess.TeamID, &sess.UserID, &sess.ExternalID,
-		&sess.Title, &sess.WorkspaceDir, &sess.ParentSessionID, &sess.CreatedAt, &sess.UpdatedAt); err != nil {
+		&sess.Title, &sess.WorkspaceDir, &sess.ParentSessionID, &costReset, &sess.CreatedAt, &sess.UpdatedAt); err != nil {
 		return Session{}, err
+	}
+	if costReset.Valid {
+		t := costReset.Time
+		sess.CostResetAt = &t
 	}
 	return sess, nil
 }
@@ -260,14 +283,19 @@ func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
 func (s *Store) GetSessionByExternalID(ctx context.Context, externalID string) (Session, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, kind, COALESCE(bot_id,''), COALESCE(team_id,''), COALESCE(user_id,''), COALESCE(external_id,''),
-		       COALESCE(title,''), COALESCE(workspace_dir,''), COALESCE(parent_session_id,''), created_at, updated_at
+		       COALESCE(title,''), COALESCE(workspace_dir,''), COALESCE(parent_session_id,''), cost_reset_at, created_at, updated_at
 		FROM sessions WHERE external_id = ?
 		LIMIT 1
 	`, externalID)
 	var sess Session
+	var costReset sql.NullTime
 	if err := row.Scan(&sess.ID, &sess.Kind, &sess.BotID, &sess.TeamID, &sess.UserID, &sess.ExternalID,
-		&sess.Title, &sess.WorkspaceDir, &sess.ParentSessionID, &sess.CreatedAt, &sess.UpdatedAt); err != nil {
+		&sess.Title, &sess.WorkspaceDir, &sess.ParentSessionID, &costReset, &sess.CreatedAt, &sess.UpdatedAt); err != nil {
 		return Session{}, err
+	}
+	if costReset.Valid {
+		t := costReset.Time
+		sess.CostResetAt = &t
 	}
 	return sess, nil
 }
@@ -275,7 +303,7 @@ func (s *Store) GetSessionByExternalID(ctx context.Context, externalID string) (
 func (s *Store) ListSessions(ctx context.Context, botID, kind string) ([]Session, error) {
 	query := `
 		SELECT id, kind, COALESCE(bot_id,''), COALESCE(team_id,''), COALESCE(user_id,''), COALESCE(external_id,''),
-		       COALESCE(title,''), COALESCE(workspace_dir,''), COALESCE(parent_session_id,''), created_at, updated_at
+		       COALESCE(title,''), COALESCE(workspace_dir,''), COALESCE(parent_session_id,''), cost_reset_at, created_at, updated_at
 		FROM sessions WHERE 1=1
 	`
 	var args []any
@@ -298,13 +326,32 @@ func (s *Store) ListSessions(ctx context.Context, botID, kind string) ([]Session
 	var out []Session
 	for rows.Next() {
 		var sess Session
+		var costReset sql.NullTime
 		if err := rows.Scan(&sess.ID, &sess.Kind, &sess.BotID, &sess.TeamID, &sess.UserID, &sess.ExternalID,
-			&sess.Title, &sess.WorkspaceDir, &sess.ParentSessionID, &sess.CreatedAt, &sess.UpdatedAt); err != nil {
+			&sess.Title, &sess.WorkspaceDir, &sess.ParentSessionID, &costReset, &sess.CreatedAt, &sess.UpdatedAt); err != nil {
 			return nil, err
+		}
+		if costReset.Valid {
+			t := costReset.Time
+			sess.CostResetAt = &t
 		}
 		out = append(out, sess)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) ResetSessionCost(ctx context.Context, id string) (time.Time, error) {
+	now := time.Now().UTC()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE sessions SET cost_reset_at = ? WHERE id = ?
+	`, now, id)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return time.Time{}, sql.ErrNoRows
+	}
+	return now, nil
 }
 
 func (s *Store) UpdateSessionTitle(ctx context.Context, id, title string) error {
@@ -345,6 +392,64 @@ func (s *Store) DeleteMessagesAfter(ctx context.Context, sessionID, afterMessage
 	}
 	n, _ := res.RowsAffected()
 	return n, nil
+}
+
+// ReplaceMessagesAfter atomically deletes all messages inserted after afterMessageID in sessionID
+// and inserts newMsg within a single transaction, preserving prior messages if regeneration fails earlier.
+func (s *Store) ReplaceMessagesAfter(ctx context.Context, sessionID, afterMessageID string, newMsg Message) (Message, error) {
+	if newMsg.ID == "" {
+		newMsg.ID = uuid.NewString()
+	}
+	if newMsg.CreatedAt.IsZero() {
+		newMsg.CreatedAt = time.Now().UTC()
+	}
+	newMsg.SessionID = sessionID
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Message{}, fmt.Errorf("begin replace messages tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var pivotRowID int64
+	if err := tx.QueryRowContext(ctx, `SELECT rowid FROM messages WHERE id = ? AND session_id = ?`, afterMessageID, sessionID).Scan(&pivotRowID); err != nil {
+		return Message{}, fmt.Errorf("pivot message %s not found: %w", afterMessageID, err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE session_id = ? AND rowid > ?`, sessionID, pivotRowID); err != nil {
+		return Message{}, fmt.Errorf("delete messages after %s: %w", afterMessageID, err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO messages (id, session_id, role, author_name, content, reasoning, tool_calls_json, tool_call_id, attachments_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, newMsg.ID, newMsg.SessionID, newMsg.Role, nullStr(newMsg.AuthorName), newMsg.Content,
+		nullStr(newMsg.Reasoning), nullStr(newMsg.ToolCallsJSON), nullStr(newMsg.ToolCallID), nullStr(newMsg.AttachmentsJSON), newMsg.CreatedAt); err != nil {
+		return Message{}, fmt.Errorf("insert replacement message: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ? WHERE id = ?`, newMsg.CreatedAt, sessionID); err != nil {
+		return Message{}, fmt.Errorf("update session timestamp: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return Message{}, fmt.Errorf("commit replace messages tx: %w", err)
+	}
+	return newMsg, nil
+}
+
+// DeleteMessagesByIDs deletes a specific set of message IDs belonging to sessionID.
+func (s *Store) DeleteMessagesByIDs(ctx context.Context, sessionID string, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE session_id = ? AND id = ?`, sessionID, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) AppendMessage(ctx context.Context, msg Message) (Message, error) {
@@ -582,6 +687,8 @@ func (s *Store) CountUsers(ctx context.Context) (int, error) {
 
 func (s *Store) DeleteUser(ctx context.Context, id string) error {
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM auth_sessions WHERE user_id = ?`, id)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM user_preferences WHERE user_id = ?`, id)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM user_mcp_permissions WHERE user_id = ?`, id)
 	res, err := s.db.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, id)
 	if err != nil {
 		return err
@@ -591,6 +698,112 @@ func (s *Store) DeleteUser(ctx context.Context, id string) error {
 		return sql.ErrNoRows
 	}
 	return nil
+}
+
+// GetUserFavorites returns the per-user favorite model keys (stored as JSON array).
+// Returns (nil, false, nil) if the user has never saved preferences yet.
+func (s *Store) GetUserFavorites(ctx context.Context, userID string) ([]string, bool, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT favorite_models_json FROM user_preferences WHERE user_id = ?`, userID).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return []string{}, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return []string{}, true, nil
+	}
+	if out == nil {
+		out = []string{}
+	}
+	return out, true, nil
+}
+
+// SetUserFavorites persists the per-user favorite model keys.
+func (s *Store) SetUserFavorites(ctx context.Context, userID string, favorites []string) error {
+	if favorites == nil {
+		favorites = []string{}
+	}
+	raw, err := json.Marshal(favorites)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO user_preferences (user_id, favorite_models_json, updated_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT(user_id) DO UPDATE SET
+			favorite_models_json = excluded.favorite_models_json,
+			updated_at = excluded.updated_at
+	`, userID, string(raw), time.Now().UTC())
+	return err
+}
+
+// ListUserMCPPermissions returns explicit per-MCP-server allow/deny decisions for userID.
+func (s *Store) ListUserMCPPermissions(ctx context.Context, userID string) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT server_name, allowed FROM user_mcp_permissions WHERE user_id = ?
+	`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		var allowed int
+		if err := rows.Scan(&name, &allowed); err != nil {
+			return nil, err
+		}
+		out[name] = allowed != 0
+	}
+	return out, rows.Err()
+}
+
+// SetUserMCPPermissions upserts explicit allow/deny permissions per MCP server for userID.
+func (s *Store) SetUserMCPPermissions(ctx context.Context, userID string, perms map[string]bool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := time.Now().UTC()
+	for serverName, allowed := range perms {
+		name := strings.TrimSpace(serverName)
+		if name == "" {
+			continue
+		}
+		val := 0
+		if allowed {
+			val = 1
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO user_mcp_permissions (user_id, server_name, allowed, updated_at)
+			VALUES (?, ?, ?, ?)
+			ON CONFLICT(user_id, server_name) DO UPDATE SET
+				allowed = excluded.allowed,
+				updated_at = excluded.updated_at
+		`, userID, name, val, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// IsUserMCPAllowed checks if an explicit per-user permission exists for (userID, serverName).
+func (s *Store) IsUserMCPAllowed(ctx context.Context, userID, serverName string) (allowed bool, configured bool, err error) {
+	var val int
+	err = s.db.QueryRowContext(ctx, `
+		SELECT allowed FROM user_mcp_permissions WHERE user_id = ? AND server_name = ?
+	`, userID, serverName).Scan(&val)
+	if err == sql.ErrNoRows {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	return val != 0, true, nil
 }
 
 func hashSessionToken(raw string) string {

@@ -14,6 +14,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"tiamat-harness/internal/config"
+	"tiamat-harness/internal/secrets"
 )
 
 var (
@@ -231,6 +232,23 @@ func (b *BotRuntime) Reload() error {
 	}
 	if cfg.Avatar.Eyes == "" {
 		cfg.Avatar.Eyes = defAvatar.Eyes
+	}
+
+	// Decrypt Discord bot token into memory and auto-migrate legacy plaintext tokens on disk.
+	if tok := cfg.Discord.Token; tok != "" {
+		if secrets.IsEncrypted(tok) {
+			if dec, decErr := secrets.Decrypt(tok); decErr == nil {
+				cfg.Discord.Token = dec
+			}
+		} else {
+			if enc, encErr := secrets.Encrypt(tok); encErr == nil {
+				diskCfg := cfg
+				diskCfg.Discord.Token = enc
+				if out, mErr := yaml.Marshal(diskCfg); mErr == nil {
+					_ = os.WriteFile(filepath.Join(b.Dir, "bot.yaml"), out, 0o600)
+				}
+			}
+		}
 	}
 
 	soul := readOptionalFile(filepath.Join(b.Dir, "SOUL.md"))
@@ -554,7 +572,26 @@ func (m *Manager) UpdateFile(botID, filename, content string) (*BotRuntime, erro
 	if !ok {
 		return nil, fmt.Errorf("bot %q not found", botID)
 	}
-	if err := os.WriteFile(filepath.Join(rt.Dir, filename), []byte(content), 0o600); err != nil {
+	toWrite := []byte(content)
+	if filename == "bot.yaml" {
+		var parsed config.BotConfig
+		if err := yaml.Unmarshal(toWrite, &parsed); err != nil {
+			return nil, fmt.Errorf("invalid bot.yaml: %w", err)
+		}
+		if parsed.Discord.Token != "" && !secrets.IsEncrypted(parsed.Discord.Token) {
+			enc, err := secrets.Encrypt(parsed.Discord.Token)
+			if err != nil {
+				return nil, fmt.Errorf("encrypt discord token: %w", err)
+			}
+			parsed.Discord.Token = enc
+			marshaled, err := yaml.Marshal(parsed)
+			if err != nil {
+				return nil, err
+			}
+			toWrite = marshaled
+		}
+	}
+	if err := os.WriteFile(filepath.Join(rt.Dir, filename), toWrite, 0o600); err != nil {
 		return nil, err
 	}
 	return m.loadBotDir(botID)
