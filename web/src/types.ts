@@ -152,7 +152,7 @@ export interface ProviderConfig {
   has_key: boolean;
   enabled: boolean;
   configured: boolean;
-  models: { id: string; name?: string }[];
+  models: { id: string; name?: string; context_window?: number }[];
 }
 
 export interface PendingApproval {

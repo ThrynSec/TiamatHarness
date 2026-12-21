@@ -720,6 +720,75 @@ export default function App() {
     return ids.size;
   }, [persistedSwarmTraces, swarmUpdates]);
 
+  const contextStats = useMemo(() => {
+    // 1. Determine active model's max context window
+    let maxTokens = 0;
+    for (const p of activeProviders) {
+      if (p.name !== selectedProvider) continue;
+      const found = (p.models ?? []).find((m) => m.id === selectedModel);
+      if (found?.context_window && found.context_window > 0) {
+        maxTokens = found.context_window;
+      }
+      break;
+    }
+    if (maxTokens <= 0) {
+      const id = (selectedModel || '').toLowerCase();
+      if (id.includes('gemini-2') || id.includes('gemini-1.5') || id.includes('gemini-3') || id.includes('gpt-4.1')) {
+        maxTokens = 1000000;
+      } else if (id.includes('gpt-5')) {
+        maxTokens = 400000;
+      } else if (id.includes('codestral') || id.includes('devstral') || id.includes('qwen3') || id.includes('qwen-max') || id.includes('qwen-plus')) {
+        maxTokens = 256000;
+      } else if (id.includes('claude-') || id.includes('o1') || id.includes('o3') || id.includes('o4')) {
+        maxTokens = 200000;
+      } else {
+        maxTokens = 128000;
+      }
+    }
+
+    // 2. Determine current session context tokens from latest llm_call trace (+ live streaming delta) or char estimate
+    let currentTokens = 0;
+    const traces = sessionTracesQuery.data?.traces ?? [];
+    for (let i = traces.length - 1; i >= 0; i--) {
+      const tr = traces[i];
+      if (tr.kind === 'llm_call' && (tr.prompt_tokens > 0 || tr.completion_tokens > 0)) {
+        currentTokens = tr.prompt_tokens + tr.completion_tokens;
+        break;
+      }
+    }
+    if (currentTokens === 0 && messages.length > 0) {
+      let chars = 0;
+      for (const m of messages) {
+        chars += (m.content?.length ?? 0) + (m.reasoning?.length ?? 0) + (m.tool_calls_json?.length ?? 0);
+      }
+      currentTokens = Math.round(chars / 4);
+    }
+    if (liveSegments.length > 0) {
+      let liveChars = 0;
+      for (const seg of liveSegments) {
+        if (seg.kind === 'text' || seg.kind === 'reasoning') liveChars += seg.text.length;
+        else if (seg.kind === 'tool') liveChars += (seg.tool.args?.length ?? 0) + (seg.tool.result?.length ?? 0);
+      }
+      currentTokens += Math.round(liveChars / 4);
+    }
+
+    const formatK = (n: number) => {
+      const k = n / 1000;
+      if (k === 0) return '0k';
+      if (k < 10) return `${k.toFixed(1)}k`;
+      return `${Math.round(k)}k`;
+    };
+
+    const pct = maxTokens > 0 ? Math.min(100, (currentTokens / maxTokens) * 100) : 0;
+    return {
+      currentTokens,
+      maxTokens,
+      currentLabel: formatK(currentTokens),
+      maxLabel: formatK(maxTokens),
+      pct,
+    };
+  }, [activeProviders, selectedProvider, selectedModel, sessionTracesQuery.data?.traces, messages, liveSegments]);
+
   if (authQuery.isLoading) {
     return (
       <div className="flex h-full w-full items-center justify-center bg-[var(--bg)] text-[var(--ink-muted)] text-xs">
@@ -961,20 +1030,44 @@ export default function App() {
                   </button>
                 </>
               )}
-              <button
-                type="button"
-                onClick={() => setSettingsOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer"
-              >
-                <Settings className="h-3.5 w-3.5" /> Settings
-              </button>
-              <button
-                type="button"
-                onClick={() => handleStartNewSession()}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer"
-              >
-                <Plus className="h-3.5 w-3.5" /> New Chat
-              </button>
+              <div className="flex flex-col items-end gap-1.5">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSettingsOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer"
+                  >
+                    <Settings className="h-3.5 w-3.5" /> Settings
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleStartNewSession()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> New Chat
+                  </button>
+                </div>
+                <div
+                  title={`${contextStats.currentTokens.toLocaleString()} / ${contextStats.maxTokens.toLocaleString()} tokens (${contextStats.pct.toFixed(1)}%)`}
+                  className="flex w-full items-center gap-2"
+                >
+                  <span className="shrink-0 font-mono text-[10px] text-[var(--ink-muted)]">
+                    Context : {contextStats.currentLabel}/{contextStats.maxLabel}
+                  </span>
+                  <div className="h-1.5 flex-1 min-w-[64px] overflow-hidden rounded-full bg-[var(--surface-subtle)] border border-[var(--border)]/60">
+                    <div
+                      style={{ width: `${contextStats.pct}%` }}
+                      className={`h-full rounded-full transition-all duration-300 ${
+                        contextStats.pct >= 80
+                          ? 'bg-rose-500'
+                          : contextStats.pct >= 60
+                          ? 'bg-amber-500'
+                          : 'bg-emerald-500'
+                      }`}
+                    />
+                  </div>
+                </div>
+              </div>
             </div>
           </header>
 

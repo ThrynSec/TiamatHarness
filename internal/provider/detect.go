@@ -123,17 +123,32 @@ func DetectModels(ctx context.Context, pc config.ProviderConfig) ([]config.Model
 
 	var parsed struct {
 		Data []struct {
-			ID          string `json:"id"`
-			Name        string `json:"name"`
-			DisplayName string `json:"display_name"`
+			ID               string `json:"id"`
+			Name             string `json:"name"`
+			DisplayName      string `json:"display_name"`
+			ContextLength    int    `json:"context_length"`
+			MaxContextLength int    `json:"max_context_length"`
+			ContextWindow    int    `json:"context_window"`
+			InputTokenLimit  int    `json:"input_token_limit"`
 		} `json:"data"`
 		Models []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
+			ID              string `json:"id"`
+			Name            string `json:"name"`
+			ContextLength   int    `json:"context_length"`
+			InputTokenLimit int    `json:"inputTokenLimit"`
 		} `json:"models"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return nil, fmt.Errorf("invalid models JSON from provider")
+	}
+
+	pickCtx := func(id string, candidates ...int) int {
+		for _, v := range candidates {
+			if v > 0 {
+				return v
+			}
+		}
+		return inferContextWindow(id)
 	}
 
 	seen := make(map[string]bool)
@@ -150,7 +165,11 @@ func DetectModels(ctx context.Context, pc config.ProviderConfig) ([]config.Model
 		if label == "" {
 			label = m.ID
 		}
-		models = append(models, config.ModelConfig{ID: m.ID, Name: label})
+		models = append(models, config.ModelConfig{
+			ID:            m.ID,
+			Name:          label,
+			ContextWindow: pickCtx(m.ID, m.ContextWindow, m.ContextLength, m.MaxContextLength, m.InputTokenLimit),
+		})
 	}
 	for _, m := range parsed.Models {
 		id := m.ID
@@ -165,7 +184,11 @@ func DetectModels(ctx context.Context, pc config.ProviderConfig) ([]config.Model
 		if label == "" {
 			label = id
 		}
-		models = append(models, config.ModelConfig{ID: id, Name: label})
+		models = append(models, config.ModelConfig{
+			ID:            id,
+			Name:          label,
+			ContextWindow: pickCtx(id, m.ContextLength, m.InputTokenLimit),
+		})
 	}
 
 	sort.Slice(models, func(i, j int) bool { return models[i].ID < models[j].ID })
@@ -173,4 +196,30 @@ func DetectModels(ctx context.Context, pc config.ProviderConfig) ([]config.Model
 		return nil, fmt.Errorf("no models returned by provider")
 	}
 	return models, nil
+}
+
+// inferContextWindow returns a sensible default context window for well-known model families
+// when a provider's /models endpoint does not include context length metadata.
+func inferContextWindow(modelID string) int {
+	id := strings.ToLower(modelID)
+	switch {
+	case strings.Contains(id, "gemini-2") || strings.Contains(id, "gemini-1.5") || strings.Contains(id, "gemini-3"):
+		return 1000000
+	case strings.Contains(id, "gpt-4.1"):
+		return 1000000
+	case strings.Contains(id, "gpt-5"):
+		return 400000
+	case strings.Contains(id, "claude-"):
+		return 200000
+	case strings.Contains(id, "o1") || strings.Contains(id, "o3") || strings.Contains(id, "o4"):
+		return 200000
+	case strings.Contains(id, "codestral") || strings.Contains(id, "devstral"):
+		return 256000
+	case strings.Contains(id, "qwen3") || strings.Contains(id, "qwen-max") || strings.Contains(id, "qwen-plus"):
+		return 256000
+	case strings.Contains(id, "deepseek"):
+		return 128000
+	default:
+		return 128000
+	}
 }
