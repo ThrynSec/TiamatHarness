@@ -17,6 +17,7 @@ import type { EditedFileTab, WorkspaceFileResponse } from '../types';
 
 interface Props {
   sessionId: string;
+  remoteId?: string;
   open: boolean;
   tabs: EditedFileTab[];
   activePath: string;
@@ -59,6 +60,7 @@ function formatBytes(bytes: number): string {
 
 export const WorkspaceFilePane: React.FC<Props> = ({
   sessionId,
+  remoteId,
   open,
   tabs,
   activePath,
@@ -123,7 +125,7 @@ export const WorkspaceFilePane: React.FC<Props> = ({
     setLoading(true);
     setError('');
     api
-      .getSessionWorkspaceFile(sessionId, activeTab.path)
+      .getSessionWorkspaceFile(sessionId, activeTab.path, remoteId || undefined)
       .then((res) => {
         if (!cancelled) {
           setFileData(res);
@@ -141,7 +143,7 @@ export const WorkspaceFilePane: React.FC<Props> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, sessionId, activeTab?.path, activeTab?.updatedAt, refreshTick]);
+  }, [open, sessionId, remoteId, activeTab?.path, activeTab?.updatedAt, refreshTick]);
 
   const activeExt = activeTab ? getExt(activeTab.path) : '';
   const supportsPreview = isWebExt(activeExt) || isMarkdownExt(activeExt);

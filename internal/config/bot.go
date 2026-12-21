@@ -9,9 +9,10 @@ type BotConfig struct {
 	SharedWith   []string         `yaml:"shared_with,omitempty" json:"shared_with,omitempty"`
 	Provider     string           `yaml:"provider,omitempty" json:"provider,omitempty"`
 	Model        string           `yaml:"model,omitempty" json:"model,omitempty"`
-	Avatar       AvatarConfig     `yaml:"avatar,omitempty" json:"avatar"`
-	MCPAllowlist []string         `yaml:"mcp_allowlist,omitempty" json:"mcp_allowlist,omitempty"`
-	Discord      DiscordBotConfig `yaml:"discord,omitempty" json:"discord"`
+	Avatar             AvatarConfig     `yaml:"avatar,omitempty" json:"avatar"`
+	MCPAllowlist       []string         `yaml:"mcp_allowlist,omitempty" json:"mcp_allowlist,omitempty"`
+	SwarmAllowedModels []string         `yaml:"swarm_allowed_models,omitempty" json:"swarm_allowed_models,omitempty"` // ["provider/model", ...] overrides global default when non-empty
+	Discord            DiscordBotConfig `yaml:"discord,omitempty" json:"discord"`
 }
 
 type AvatarConfig struct {

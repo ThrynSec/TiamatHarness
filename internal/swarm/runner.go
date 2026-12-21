@@ -48,6 +48,7 @@ type SpawnRequest struct {
 type SpawnResult struct {
 	TraceID          string  `json:"trace_id"`
 	Role             string  `json:"role"`
+	Model            string  `json:"model,omitempty"`
 	Status           string  `json:"status"`
 	Result           string  `json:"result"`
 	PromptTokens     int     `json:"prompt_tokens"`
@@ -57,11 +58,12 @@ type SpawnResult struct {
 
 // Runner executes ephemeral, in-memory Swarm sub-agents with depth, timeout, and budget caps.
 type Runner struct {
-	store     *store.Store
-	providers *provider.Registry
-	mcp       *mcp.Manager
-	publish   EventPublisher
-	maxDepth  int
+	store           *store.Store
+	providers       *provider.Registry
+	mcp             *mcp.Manager
+	publish         EventPublisher
+	maxDepth        int
+	allowedModelsFn func(botID string) []string
 }
 
 func NewRunner(st *store.Store, prov *provider.Registry, mm *mcp.Manager, publish EventPublisher) *Runner {
@@ -72,6 +74,11 @@ func NewRunner(st *store.Store, prov *provider.Registry, mm *mcp.Manager, publis
 		publish:   publish,
 		maxDepth:  1, // spec default: max_depth = 1 prevents fork-bombing
 	}
+}
+
+// SetAllowedModelsResolver configures a callback returning allowed "provider/model" pairs for a bot.
+func (r *Runner) SetAllowedModelsResolver(fn func(botID string) []string) {
+	r.allowedModelsFn = fn
 }
 
 // RegisterTool registers the built-in `spawn_swarm_agent` tool in the MCP manager.
@@ -169,7 +176,63 @@ func (r *Runner) Spawn(ctx context.Context, parentBotID, sessionID, parentTraceI
 	start := time.Now()
 	r.emit(sessionID, traceID, req.Role, "running", "")
 
-	client, provName, modelID, err := r.providers.Resolve(req.ProviderOverride, req.ModelOverride)
+	reqProv := strings.TrimSpace(req.ProviderOverride)
+	reqModel := strings.TrimSpace(req.ModelOverride)
+	// Support "provider/model" passed directly in model_override
+	if reqProv == "" && strings.Contains(reqModel, "/") {
+		if idx := strings.Index(reqModel, "/"); idx > 0 {
+			candProv := reqModel[:idx]
+			candMod := reqModel[idx+1:]
+			if _, _, _, checkErr := r.providers.Resolve(candProv, candMod); checkErr == nil {
+				reqProv = candProv
+				reqModel = candMod
+			}
+		}
+	}
+
+	if r.allowedModelsFn != nil {
+		allowedList := r.allowedModelsFn(parentBotID)
+		if len(allowedList) > 0 {
+			type pair struct{ prov, mod, raw string }
+			var parsed []pair
+			for _, raw := range allowedList {
+				raw = strings.TrimSpace(raw)
+				idx := strings.Index(raw, "/")
+				if idx <= 0 || idx == len(raw)-1 {
+					continue
+				}
+				parsed = append(parsed, pair{prov: raw[:idx], mod: raw[idx+1:], raw: raw})
+			}
+			if len(parsed) > 0 {
+				if reqProv == "" && reqModel == "" {
+					// Default to the first user-approved swarm model
+					reqProv = parsed[0].prov
+					reqModel = parsed[0].mod
+				} else {
+					matched := false
+					for _, p := range parsed {
+						if reqProv != "" && reqModel != "" && p.prov == reqProv && p.mod == reqModel {
+							matched = true
+							break
+						}
+						if reqProv == "" && reqModel != "" && p.mod == reqModel {
+							reqProv = p.prov
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						err := fmt.Errorf("requested swarm model %q is not in the allowed swarm models checklist; choose one of: %s",
+							strings.Trim(reqProv+"/"+reqModel, "/"), strings.Join(allowedList, ", "))
+						r.emit(sessionID, traceID, req.Role, "error", err.Error())
+						return SpawnResult{}, err
+					}
+				}
+			}
+		}
+	}
+
+	client, provName, modelID, err := r.providers.Resolve(reqProv, reqModel)
 	if err != nil {
 		r.emit(sessionID, traceID, req.Role, "error", err.Error())
 		return SpawnResult{}, err
@@ -274,6 +337,7 @@ func (r *Runner) Spawn(ctx context.Context, parentBotID, sessionID, parentTraceI
 	return SpawnResult{
 		TraceID:          traceID,
 		Role:             req.Role,
+		Model:            provName + "/" + modelID,
 		Status:           "ok",
 		Result:           finalText,
 		PromptTokens:     totalPrompt,

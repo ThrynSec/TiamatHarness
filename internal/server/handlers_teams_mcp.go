@@ -1,0 +1,228 @@
+package server
+
+import (
+	"encoding/json"
+	"github.com/go-chi/chi/v5"
+	"net/http"
+	"tiamat-harness/internal/harness"
+	"tiamat-harness/internal/provider"
+	"tiamat-harness/internal/store"
+	"tiamat-harness/internal/team"
+)
+
+func (s *Server) handleListMCPServers(w http.ResponseWriter, r *http.Request) {
+	if s.mcp == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"servers": []any{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"servers": s.mcp.ListServers()})
+}
+
+func (s *Server) handleListMCPTools(w http.ResponseWriter, r *http.Request) {
+	if s.mcp == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"tools": []any{}})
+		return
+	}
+	botID := r.URL.Query().Get("bot_id")
+	tools := s.mcp.ListTools(botID)
+	if tools == nil {
+		tools = []provider.ToolDefinition{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tools": tools})
+}
+
+func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
+	if s.mcp == nil {
+		writeError(w, http.StatusServiceUnavailable, "mcp manager not initialized")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	// V-07: Verify caller owns the session associated with this pending HITL approval.
+	sessID, ok := s.mcp.GetPendingApprovalSession(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "approval not found or already resolved")
+		return
+	}
+	sess, err := s.store.GetSession(r.Context(), sessID)
+	caller, hasUser := currentUser(r.Context())
+	if err != nil || !hasUser || !s.canAccessSession(caller, sess) {
+		writeError(w, http.StatusForbidden, "access denied to approval")
+		return
+	}
+	var body struct {
+		Approved bool `json:"approved"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if err := s.mcp.ResolveApproval(id, body.Approved); err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"approval_id": id, "approved": body.Approved})
+}
+
+func (s *Server) handleListTeams(w http.ResponseWriter, r *http.Request) {
+	if s.teams == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"teams": []any{}})
+		return
+	}
+	u, _ := currentUser(r.Context())
+	all := s.teams.List()
+	visible := make([]team.TeamConfig, 0, len(all))
+	for _, t := range all {
+		if s.canAccessTeam(u, t) {
+			visible = append(visible, t)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"teams": visible})
+}
+
+func (s *Server) handleUpsertTeam(w http.ResponseWriter, r *http.Request) {
+	if s.teams == nil {
+		writeError(w, http.StatusServiceUnavailable, "team engine not initialized")
+		return
+	}
+	u, hasU := currentUser(r.Context())
+	if !hasU {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	var cfg team.TeamConfig
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if existing, ok := s.teams.Get(cfg.ID); ok {
+		if !s.canManageTeam(u, existing) {
+			writeError(w, http.StatusForbidden, "only the team owner or an authorized admin can modify this team")
+			return
+		}
+		cfg.OwnerID = existing.OwnerID
+	} else {
+		if !isAdminRole(u.Role) || cfg.OwnerID == "" {
+			cfg.OwnerID = u.ID
+		}
+	}
+	saved, err := s.teams.Upsert(cfg)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, saved)
+}
+
+func (s *Server) handleDeleteTeam(w http.ResponseWriter, r *http.Request) {
+	if s.teams == nil {
+		writeError(w, http.StatusServiceUnavailable, "team engine not initialized")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	existing, ok := s.teams.Get(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "team not found")
+		return
+	}
+	if u, hasU := currentUser(r.Context()); !hasU || !s.canManageTeam(u, existing) {
+		writeError(w, http.StatusForbidden, "only the team owner or an authorized admin can delete this team")
+		return
+	}
+	if err := s.teams.Delete(id); err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleListScratchpad(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if u, ok := currentUser(r.Context()); !ok || !s.canAccessSession(u, sess) {
+		writeError(w, http.StatusForbidden, "access denied to private session")
+		return
+	}
+	entries, err := s.store.ListScratchpad(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if entries == nil {
+		entries = []store.ScratchpadEntry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
+}
+
+func (s *Server) handleCostLedger(w http.ResponseWriter, r *http.Request) {
+	if s.harness == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"rows": []any{}})
+		return
+	}
+	rows, err := s.harness.CostLedger(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if rows == nil {
+		rows = []harness.LedgerRow{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rows": rows})
+}
+
+func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
+	if s.harness == nil {
+		writeError(w, http.StatusServiceUnavailable, "harness not initialized")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	u, ok := currentUser(r.Context())
+	if !ok || !s.canAccessSession(u, sess) {
+		writeError(w, http.StatusForbidden, "access denied to private session")
+		return
+	}
+	var body struct {
+		UpToMessageID string `json:"up_to_message_id"`
+		Title         string `json:"title"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+	forked, err := s.harness.ForkSession(r.Context(), id, body.UpToMessageID, body.Title, u.ID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, forked)
+}
+
+func (s *Server) handleConsolidateMemory(w http.ResponseWriter, r *http.Request) {
+	if s.harness == nil || s.bots == nil {
+		writeError(w, http.StatusServiceUnavailable, "harness not initialized")
+		return
+	}
+	botID := chi.URLParam(r, "id")
+	rt, ok := s.bots.Get(botID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "bot not found")
+		return
+	}
+	if u, hasU := currentUser(r.Context()); !hasU || !s.canManageBot(u, rt.Snapshot()) {
+		writeError(w, http.StatusForbidden, "access denied")
+		return
+	}
+	archived, err := s.harness.ConsolidateMemory(r.Context(), botID, 50)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"bot_id": botID, "archived_count": archived})
+}

@@ -17,6 +17,7 @@ import (
 	"tiamat-harness/internal/heartbeat"
 	"tiamat-harness/internal/mcp"
 	"tiamat-harness/internal/provider"
+	"tiamat-harness/internal/remote"
 	"tiamat-harness/internal/server"
 	"tiamat-harness/internal/store"
 	"tiamat-harness/internal/swarm"
@@ -86,6 +87,16 @@ func Start(opts Options) (*Runtime, error) {
 		srv.Hub().Publish(sessionID, server.Event{Type: eventType, Data: data})
 	}
 	swarmRunner := swarm.NewRunner(st, prov, mcpMgr, pub)
+	swarmRunner.SetAllowedModelsResolver(func(botID string) []string {
+		if botID != "" {
+			if rt, ok := botMgr.Get(botID); ok {
+				if custom := rt.Snapshot().Config.SwarmAllowedModels; len(custom) > 0 {
+					return custom
+				}
+			}
+		}
+		return cfg.Defaults.SwarmAllowedModels
+	})
 	swarmRunner.RegisterTool()
 
 	teamEngine, err := team.NewEngine(cfg.HomeDir, st, botMgr, prov, pub)
@@ -104,6 +115,12 @@ func Start(opts Options) (*Runtime, error) {
 	discordMgr := discord.NewManager(botMgr, st, prov)
 	srv.SetDiscord(discordMgr)
 	go discordMgr.ConnectEnabledBots()
+
+	if remoteMgr, err := remote.NewManager(cfg.HomeDir); err == nil {
+		srv.SetRemotes(remoteMgr)
+	} else {
+		log.Printf("warning: remote server manager unavailable: %v", err)
+	}
 
 	if distFS, err := web.DistFS(); err == nil {
 		srv.SetFrontend(distFS)

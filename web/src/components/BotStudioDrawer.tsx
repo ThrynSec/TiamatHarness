@@ -1,14 +1,17 @@
 import React, { useEffect, useState } from 'react';
-import { Globe, Lock, MessageCircle, Save, Trash2, Users, X } from 'lucide-react';
+import { GitBranch, Globe, Lock, MessageCircle, Save, Trash2, Users, X } from 'lucide-react';
 import { api } from '../api';
-import type { AvatarEyes, AvatarHead, AvatarPalette, AvatarState, BotSnapshot, User } from '../types';
+import type { AvatarEyes, AvatarHead, AvatarPalette, AvatarState, BotSnapshot, ProviderConfig, User } from '../types';
 import { EYE_SHAPES, HEAD_SHAPES, PALETTE_HEX, ProceduralAvatar } from './ProceduralAvatar';
+import { SwarmModelsChecklist } from './SwarmModelsChecklist';
 
 const BRAIN_FILES = ['SOUL.md', 'HEARTBEAT.md', 'MEMORY.md', 'SKILLS.md', 'bot.yaml'] as const;
 type BrainFile = (typeof BRAIN_FILES)[number];
 
 interface BotStudioDrawerProps {
   bot: BotSnapshot | null;
+  providers?: ProviderConfig[];
+  globalSwarmModels?: string[];
   onClose: () => void;
   onUpdated: (updated: BotSnapshot) => void;
   onDeleted?: (botId: string) => void;
@@ -40,11 +43,19 @@ function serializeBotYaml(bot: BotSnapshot): string {
       lines.push(`  - ${item}`);
     }
   }
+  if (bot.config.swarm_allowed_models && bot.config.swarm_allowed_models.length > 0) {
+    lines.push('swarm_allowed_models:');
+    for (const item of bot.config.swarm_allowed_models) {
+      lines.push(`  - ${item}`);
+    }
+  }
   return lines.join('\n') + '\n';
 }
 
 export const BotStudioDrawer: React.FC<BotStudioDrawerProps> = ({
   bot,
+  providers = [],
+  globalSwarmModels = [],
   onClose,
   onUpdated,
   onDeleted,
@@ -346,6 +357,42 @@ export const BotStudioDrawer: React.FC<BotStudioDrawerProps> = ({
                   )}
                 </div>
               )}
+            </div>
+
+            {/* Per-Bot Swarm Models Checklist */}
+            <div className="pt-2 border-t border-[var(--border)] space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--ink-muted)]">
+                  <GitBranch className="h-3.5 w-3.5" /> Swarm Models
+                </div>
+                {(bot.config.swarm_allowed_models?.length ?? 0) > 0 ? (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const updated = await api.updateBotSwarmModels(bot.id, []);
+                      onUpdated(updated);
+                    }}
+                    className="text-[10px] text-[var(--ink-muted)] hover:text-[var(--ink)] underline cursor-pointer"
+                  >
+                    Use global default
+                  </button>
+                ) : (
+                  <span className="text-[10px] text-[var(--ink-muted)]">
+                    {globalSwarmModels.length > 0
+                      ? `Inheriting ${globalSwarmModels.length} global`
+                      : 'Default model'}
+                  </span>
+                )}
+              </div>
+              <SwarmModelsChecklist
+                compact
+                providers={providers}
+                selected={bot.config.swarm_allowed_models ?? []}
+                onChange={async (next) => {
+                  const updated = await api.updateBotSwarmModels(bot.id, next);
+                  onUpdated(updated);
+                }}
+              />
             </div>
           </div>
 

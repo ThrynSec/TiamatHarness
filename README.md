@@ -4,99 +4,98 @@
 
 <h1 align="center">Tiamat Harness</h1>
 
-<p align="center"><img src="https://img.shields.io/badge/version-0.4.0-B85D5D?style=flat-square" alt="Version 0.4.0" /> <img src="https://img.shields.io/badge/license-GPL--3.0-1C1B19?style=flat-square&logo=gnu&logoColor=white" alt="GPL-3.0 License" /> <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-7E96B0?style=flat-square" alt="Platform Windows | Linux" /> <img src="https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go" /> <img src="https://img.shields.io/badge/MCP-Native-8FA895?style=flat-square" alt="MCP Native" /></p>
+<p align="center"><img src="https://img.shields.io/badge/version-0.5.0-B85D5D?style=flat-square" alt="Version 0.5.0" /> <img src="https://img.shields.io/badge/license-GPL--3.0-1C1B19?style=flat-square&logo=gnu&logoColor=white" alt="GPL-3.0 License" /> <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-7E96B0?style=flat-square" alt="Platform Windows | Linux" /> <img src="https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go" /> <img src="https://img.shields.io/badge/MCP-Native-8FA895?style=flat-square" alt="MCP Native" /></p>
 
-> **A local-first, single-binary AI Agent Harness for persistent, life-like bots that interact with you and collaborate as a team.**
-
-**Tiamat Harness** is a multi-agent AI runtime written in Go with an embedded, Kimi-inspired web interface. It combines human-readable Markdown agent identities with structured SQLite state, native MCP tooling, multi-bot orchestration, ephemeral sub-agent swarms, and organic Discord integration — all compiled into a single binary.
-
----
-
-## Core Philosophy
-
-1. **Human-Readable Brains, Structured State** — Persistent bot identities live as plain Markdown and YAML files on disk (`~/.tiamat/bots/<id>/`) with live hot-reload. High-volume runtime state (sessions, messages, tool traces, cost ledgers, and FTS5 memory archives) lives in a single CGo-free SQLite database (WAL mode).
-2. **Single-Binary Simplicity** — One Go binary serves the HTTP/SSE API, runs background cron heartbeats, manages MCP servers, connects to Discord, and serves the embedded React frontend via `//go:embed`.
-3. **Calm, Editorial Transparency** — Inspired by Kimi AI's high-whitespace aesthetic, complex agent internals (reasoning tokens, MCP tool calls, HITL approvals, Team handoffs, Swarm trees, and silent Discord reads) appear as sleek, collapsible inline cards rather than cluttering the conversation.
+<p align="center">
+  <strong>A local-first desktop app and self-hostable home for persistent AI agents that remember you, collaborate in teams, and work safely on your machine.</strong>
+</p>
 
 ---
 
-## Key Features
+## Why Tiamat Harness?
 
-### Persistent Bots & Multi-Session Engine
-* **Markdown-Driven Identity:** Each bot is defined by `bot.yaml`, `SOUL.md` (personality & mission), `HEARTBEAT.md` (cron schedules & recurring tasks), `MEMORY.md` (curated long-term memory), and `SKILLS.md` (playbooks & tool rules).
-* **Live Hot-Reload:** Editing any bot file on disk or through the built-in **Bot Studio Drawer** immediately updates the running bot for the next turn via `fsnotify`.
-* **Unlimited Concurrent Sessions:** A single bot can simultaneously run Web UI chats, headless Heartbeat jobs, and Discord channel threads while safely synchronizing memory updates.
+Most AI chat apps treat every conversation as disposable and lock your assistants inside someone else's cloud. **Tiamat Harness** runs as a single lightweight binary on your own computer (or home server) and gives each of your AI bots a persistent identity stored as plain Markdown files you can read and edit anytime.
 
-### Procedural Cute-Eye Avatars
-* Every bot receives a deterministic SVG avatar generated from its ID (and customizable in `bot.yaml`), combining **5 muted palettes** (Warm Sage, Slate Mist, Soft Terracotta, Muted Lavender, Sand Ochre) with **5 expressive eye shapes** (`dots`, `arcs`, `pills`, `stars`, `halfmoons`).
-* **SSE-Driven Animations:** Avatars react in real time across 4 states: `idle` (breathing + blinking), `thinking` (drifting gaze + orbital pulse), `answering` (rhythmic bounce synced to token streaming), and `error` (shake + soft `X` eyes).
-
-### Multi-Agent Collaboration: Teams & Swarms
-* **Teams (Persistent Multi-Bot):** Group 2+ persistent bots into a shared session with a SQLite-backed **Scratchpad**.
-  * *Hierarchical (With Leader):* A Leader bot delegates tasks in parallel via `delegate_task`, reviews artifacts, and synthesizes the final answer.
-  * *Decentralized (Leaderless):* Turn-based collaboration via `@bot_id` mentions or lightweight routing with strict `max_turns` and cooldown guardrails.
-* **Swarms (Ephemeral Sub-Agents):** Any bot can call `spawn_swarm_agent` to launch isolated, in-memory worker goroutines with scoped tools, timeouts, token/USD budget caps, and `max_depth = 1` protection — rendered in the UI as an expandable **Swarm Tree**.
-
-### Native MCP Client & Human-in-the-Loop (HITL)
-* Central `MCPManager` supporting both local `stdio` child processes (with auto-restart) and remote `Streamable HTTP / SSE` servers.
-* Per-bot tool allowlists with `<server_name>__<tool_name>` namespacing.
-* **HITL Approval Gates:** Sensitive tools pause execution and prompt for user approval directly in the Web UI or via private Discord DM before running.
-
-### Model-Agnostic Providers
-* Unified streaming `provider.Client` supporting both **OpenAI-compatible** (`/chat/completions`) and **Anthropic-compatible** (`/messages`) endpoints — including reasoning/thinking tokens, tool calls, vision inputs, and local runtimes (Ollama, vLLM, OpenRouter, custom gateways).
-* Bots, Heartbeats, and Swarm workers can each target different endpoints and models.
-
-### Organic Discord Presence
-* Optional per-bot Discord integration (`discordgo`) supporting both **Reactive Mode** (`@mentions`, replies, DMs with message coalescing/debounce, typing indicators, natural chunking, and threads) and **Ambient Mode** (jittered periodic channel reads with `pass`, `react_emoji`, `reply_or_chime_in`, and silent `update_memory` actions).
-* **Trust Tiers & UI Mirroring:** Privileged local MCP tools are restricted to `admin_user_ids`, and Discord sessions mirror live in the Web UI with one-click mute/pause.
-
-### Built-In Harness Essentials
-* **Automatic Context Compaction** when sessions exceed 75% of the context window.
-* **Memory Consolidation & FTS5 Archive** to deduplicate `MEMORY.md` and keep archived facts searchable via `search_archive`.
-* **Observability & Cost Ledger** tracking latency, token usage, and estimated USD cost across bots, sessions, teams, and swarms.
-* **Session Forking** to branch conversations from any historical message.
-* **Workspace Sandboxing** jailing built-in file/shell tools to `~/.tiamat/workspaces/<bot_id>/`.
+Double-click **`tiamat.exe`** to open the native desktop app, plug in an API key (or a local model), and start building bots that remember past sessions, schedule their own recurring tasks, spin up sub-agent swarms, edit files with a live side-by-side preview, or join your Discord server.
 
 ---
 
-## Architecture & Layout
+## What You Can Do With It
 
-### Runtime Workspace (`~/.tiamat/`)
-```text
-~/.tiamat/
-├── config.yaml                  # Global providers, MCP servers, UI defaults
-├── tiamat.db                    # SQLite (WAL): sessions, messages, traces, costs, FTS5
-├── workspaces/                  # Per-bot sandboxed working directories
-│   └── researcher-01/
-└── bots/
-    └── researcher-01/
-        ├── bot.yaml             # Model preset, avatar config, MCP allowlist, Discord config
-        ├── SOUL.md              # Personality, values, tone, primary mission
-        ├── HEARTBEAT.md         # Cron schedules & recurring task instructions
-        ├── MEMORY.md            # Long-term curated facts & user preferences
-        └── SKILLS.md            # Procedural playbooks & tool usage rules
-```
+### Bots That Actually Persist
+Each bot lives in its own folder (`~/.tiamat/bots/<id>/`) made of simple Markdown files - `SOUL.md` for personality, `MEMORY.md` for long-term facts, `SKILLS.md` for learned playbooks, and `HEARTBEAT.md` for scheduled cron tasks.
+- **Live Bot Studio:** Edit a bot's files, dragon avatar (10 colors, 10 head shapes, 8 eye styles), visibility, and allowed swarm models right in the app - changes hot-reload immediately.
+- **Self-Managed Memory:** Bots can save, curate, and consolidate their own memories across sessions, automatically archiving older facts into full-text search so nothing is lost.
+- **Meta Sessions:** Click any bot or team to open its dedicated Meta Session - a master conversation that has awareness of every other session you've had with them.
 
-### Technology Stack
-* **Backend:** Go 1.23+, `chi/v5`, Server-Sent Events (SSE), `modernc.org/sqlite` (WAL + FTS5), `errgroup`, `robfig/cron/v3`, `fsnotify`, `mcp-go`, `discordgo`, `yaml.v3`.
-* **Frontend (Embedded):** React 19, TypeScript, Vite, Tailwind CSS v4, TanStack Query, `lucide-react`, `react-markdown`, `shiki`.
+### Work Directly on Your Files (With Live Preview)
+Point any session at a local project folder, drop in files or images, and let your agent work alongside you:
+- **Live Workspace File Viewer:** Whenever an agent creates or edits a file, a resizable right-hand panel pops open with browser-style tabs - rendering **Markdown**, **syntax-clean raw code**, and **sandboxed HTML/SVG web previews** in real time.
+- **Native MCP & Approval Controls:** Connect local (`stdio`) or remote (`HTTP/SSE`) MCP tool servers, and choose how much autonomy to grant: *Ask Each*, *External Only*, *Team Lead*, or *YOLO*.
 
+### Multi-Agent Teams & Model-Flexible Swarms
+- **Teams:** Put two or more bots in the same room - either under a **Leader** bot that delegates and synthesizes work, or **Leaderless** for open back-and-forth collaboration.
+- **Swarms With Your Choice of Models:** Agents can spawn parallel in-memory sub-agents for focused subtasks, tracked in a floating Swarm Monitor. You decide exactly which models they're allowed to swarm with via a global checklist in Settings or per-bot overrides in Bot Studio.
+- **Bring Any Model:** Preconfigured for **OpenAI, Anthropic, Google (Gemini), Mistral, Qwencloud, OpenRouter, z.ai, and Local (Ollama/vLLM)** with automatic model detection, effort-level selection, and built-in prompt-cache optimization + rolling tool-output pruning to keep token costs low.
+
+### Desktop, Self-Hosted Web, Remote Servers & Discord
+- **Native Desktop (`tiamat.exe`):** Frameless Windows desktop app with instant passwordless local access.
+- **Self-Hosted Web (`tiamat_console.exe`):** Run Tiamat on a home server or VPS with multi-user accounts and private/shared/public bot permissions.
+- **Unified Remote Bots:** Sign in to your remote Tiamat server from the native desktop app so your remote-hosted bots and sessions appear right alongside your local ones in one sidebar.
+- **Discord Integration:** Connect any bot to Discord in a few clicks with reactive replies, ambient channel presence, and live mirroring in the UI.
+
+### Local-First & Sandboxed
+- **OS-Level Python Sandbox:** Agent Python execution is isolated at the OS kernel level (Windows AppContainer / Restricted Token + Low Integrity Level, or Linux `bubblewrap`) so agents can work inside the active workspace without accessing your personal files, API keys, or other bots' brains.
+- **Strict Workspace & Preview Isolation:** File tools are jailed to the session workspace, and HTML/SVG previews run inside an origin-isolated `<iframe>`.
 
 ---
 
-## Quick Start
+## Getting Started
+
+### Windows (Recommended)
+1. Download and run **`TiamatHarness-Setup.exe`** from the Releases page.
+2. Launch **Tiamat Harness** from your Start Menu or Desktop (`tiamat.exe`).
+3. Open **Settings → API Providers**, paste an API key (or enable **Local**), and click **Detect Models**.
+
+For headless or multi-user web hosting, run **`tiamat_console.exe`** - it will walk you through creating your admin account on first launch and serve the web UI at `http://127.0.0.1:8420`.
+
+### Build From Source (Windows & Linux)
+Requires **Go 1.26+** and **Node.js 20+**.
 
 ```bash
-# 1. Build the embedded React frontend
+# 1. Build the embedded web UI
 cd web && npm install && npm run build && cd ..
 
-# 2. Build the single Go binary
-go build -buildvcs=false -o tiamat ./cmd/tiamat
+# 2. Build the server/console binary (Windows or Linux)
+go build -buildvcs=false -o tiamat_console ./cmd/tiamat
 
-# 3. Run Tiamat Harness (creates ~/.tiamat/config.yaml & tiamat.db on first run)
-./tiamat
+# 3. Run it
+./tiamat_console
 ```
 
-Open `http://127.0.0.1:8420` in your browser. Configure your API keys via environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or custom endpoints in `~/.tiamat/config.yaml`).
+On Windows, you can build both executables and the GUI installer in one command:
+
+```powershell
+.\build-installer.ps1
+```
 
 ---
+
+## Where Your Data Lives
+
+Everything stays locally under `~/.tiamat/` (nothing is sent anywhere except the LLM/MCP/Discord endpoints you configure):
+
+```text
+~/.tiamat/
+├── config.yaml        # Providers, defaults, swarm model checklist, MCP servers
+├── remotes.json       # Saved remote Tiamat server sessions (tokens only, no passwords)
+├── tiamat.db          # SQLite database (sessions, messages, traces, FTS5 memory archive)
+├── bots/<id>/         # Plain-text bot brains (bot.yaml, SOUL.md, MEMORY.md, SKILLS.md, HEARTBEAT.md)
+└── workspaces/<id>/   # Per-bot sandboxed working directories
+```
+
+---
+
+## License
+
+Licensed under the [GNU General Public License v3.0](LICENSE).

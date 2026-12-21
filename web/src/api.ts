@@ -1,4 +1,8 @@
-import type { AppDefaults, Attachment, AuthMeResponse, BotDiscordStatus, BotSnapshot, ExecutionMode, Message, ProviderConfig, Session, TeamConfig, User, WorkspaceFileResponse } from './types';
+import type { AppDefaults, Attachment, AuthMeResponse, BotDiscordStatus, BotSnapshot, ExecutionMode, Message, ProviderConfig, RemoteServer, Session, TeamConfig, User, WorkspaceFileResponse } from './types';
+
+function apiBase(remoteId?: string): string {
+  return remoteId ? `/api/remotes/${encodeURIComponent(remoteId)}` : '/api';
+}
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -26,8 +30,8 @@ export const api = {
     req<User>('/api/users', { method: 'POST', body: JSON.stringify(body) }),
   deleteUser: (id: string) =>
     req<void>(`/api/users/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  getProviders: () =>
-    req<{ providers: ProviderConfig[]; defaults: AppDefaults }>('/api/providers'),
+  getProviders: (remoteId?: string) =>
+    req<{ providers: ProviderConfig[]; defaults: AppDefaults }>(`${apiBase(remoteId)}/providers`),
   updateProvider: (
     name: string,
     body: { api_key?: string; base_url?: string; clear_key?: boolean; enabled?: boolean }
@@ -48,12 +52,23 @@ export const api = {
     admin_see_all?: boolean;
     execution_mode?: ExecutionMode;
     max_tool_iterations?: number;
+    swarm_allowed_models?: string[];
   }) =>
     req<{ defaults: AppDefaults }>('/api/config/defaults', {
       method: 'PUT',
       body: JSON.stringify(body),
     }),
-  listBots: () => req<{ bots: BotSnapshot[] }>('/api/bots'),
+  listRemotes: () => req<{ remotes: RemoteServer[] }>('/api/remotes'),
+  connectRemote: (body: { name?: string; base_url: string; username: string; password: string }) =>
+    req<RemoteServer>('/api/remotes', { method: 'POST', body: JSON.stringify(body) }),
+  reauthRemote: (id: string, body: { username?: string; password: string }) =>
+    req<RemoteServer>(`/api/remotes/${encodeURIComponent(id)}/reauth`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  deleteRemote: (id: string) =>
+    req<void>(`/api/remotes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listBots: (remoteId?: string) => req<{ bots: BotSnapshot[] }>(`${apiBase(remoteId)}/bots`),
   createBot: (body: { id: string; name: string; provider?: string; model?: string; avatar?: { palette?: string; eyes?: string }; soul?: string }) =>
     req<BotSnapshot>('/api/bots', { method: 'POST', body: JSON.stringify(body) }),
   updateBotFile: (botId: string, filename: string, content: string) =>
@@ -61,10 +76,15 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ content }),
     }),
+  updateBotSwarmModels: (botId: string, swarmAllowedModels: string[]) =>
+    req<BotSnapshot>(`/api/bots/${encodeURIComponent(botId)}/swarm-models`, {
+      method: 'PUT',
+      body: JSON.stringify({ swarm_allowed_models: swarmAllowedModels }),
+    }),
   deleteBot: (botId: string) =>
     req<void>(`/api/bots/${encodeURIComponent(botId)}`, { method: 'DELETE' }),
-  openBotMetaSession: (botId: string) =>
-    req<Session>(`/api/bots/${encodeURIComponent(botId)}/meta-session`, { method: 'POST' }),
+  openBotMetaSession: (botId: string, remoteId?: string) =>
+    req<Session>(`${apiBase(remoteId)}/bots/${encodeURIComponent(botId)}/meta-session`, { method: 'POST' }),
   openTeamMetaSession: (teamId: string) =>
     req<Session>(`/api/teams/${encodeURIComponent(teamId)}/meta-session`, { method: 'POST' }),
   getBotDiscord: (botId: string) =>
@@ -89,17 +109,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ muted }),
     }),
-  listSessions: (botId?: string) =>
-    req<{ sessions: Session[] }>(`/api/sessions${botId ? `?bot_id=${encodeURIComponent(botId)}` : ''}`),
-  createSession: (body: { bot_id?: string; team_id?: string; kind?: string; title?: string; workspace_dir?: string }) =>
-    req<Session>('/api/sessions', { method: 'POST', body: JSON.stringify(body) }),
-  getSession: (id: string) =>
-    req<{ session: Session; messages: Message[] }>(`/api/sessions/${encodeURIComponent(id)}`),
-  getSessionWorkspaceFile: (id: string, filePath: string) =>
+  listSessions: (botId?: string, remoteId?: string) =>
+    req<{ sessions: Session[] }>(`${apiBase(remoteId)}/sessions${botId ? `?bot_id=${encodeURIComponent(botId)}` : ''}`),
+  createSession: (body: { bot_id?: string; team_id?: string; kind?: string; title?: string; workspace_dir?: string }, remoteId?: string) =>
+    req<Session>(`${apiBase(remoteId)}/sessions`, { method: 'POST', body: JSON.stringify(body) }),
+  getSession: (id: string, remoteId?: string) =>
+    req<{ session: Session; messages: Message[] }>(`${apiBase(remoteId)}/sessions/${encodeURIComponent(id)}`),
+  getSessionWorkspaceFile: (id: string, filePath: string, remoteId?: string) =>
     req<WorkspaceFileResponse>(
-      `/api/sessions/${encodeURIComponent(id)}/workspace-file?path=${encodeURIComponent(filePath)}`
+      `${apiBase(remoteId)}/sessions/${encodeURIComponent(id)}/workspace-file?path=${encodeURIComponent(filePath)}`
     ),
-  listSessionTraces: (id: string) =>
+  listSessionTraces: (id: string, remoteId?: string) =>
     req<{
       traces: {
         id: string;
@@ -116,19 +136,19 @@ export const api = {
         payload_json?: string;
         created_at: string;
       }[];
-    }>(`/api/sessions/${encodeURIComponent(id)}/traces`),
+    }>(`${apiBase(remoteId)}/sessions/${encodeURIComponent(id)}/traces`),
   updateSessionWorkspace: (id: string, workspaceDir: string) =>
     req<Session>(`/api/sessions/${encodeURIComponent(id)}/workspace`, {
       method: 'PATCH',
       body: JSON.stringify({ workspace_dir: workspaceDir }),
     }),
   pickFolder: () => req<{ path: string; canceled: boolean }>('/api/dialog/pick-folder', { method: 'POST' }),
-  deleteSession: (id: string) =>
-    req<void>(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  uploadAttachment: async (sessionId: string, file: File): Promise<Attachment> => {
+  deleteSession: (id: string, remoteId?: string) =>
+    req<void>(`${apiBase(remoteId)}/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  uploadAttachment: async (sessionId: string, file: File, remoteId?: string): Promise<Attachment> => {
     const fd = new FormData();
     fd.append('file', file);
-    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/attachments`, {
+    const res = await fetch(`${apiBase(remoteId)}/sessions/${encodeURIComponent(sessionId)}/attachments`, {
       method: 'POST',
       body: fd,
     });
@@ -147,18 +167,21 @@ export const api = {
       reasoning_effort?: string;
       execution_mode?: ExecutionMode;
       attachments?: Attachment[];
-    }
+    },
+    remoteId?: string
   ) =>
-    req<{ message: Message }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+    req<{ message: Message }>(`${apiBase(remoteId)}/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  sessionStreamUrl: (sessionId: string, remoteId?: string) =>
+    `${apiBase(remoteId)}/sessions/${encodeURIComponent(sessionId)}/stream`,
   listMCPTools: (botId?: string) =>
     req<{ tools: { name: string; description?: string }[] }>(
       `/api/mcp/tools${botId ? `?bot_id=${encodeURIComponent(botId)}` : ''}`
     ),
-  resolveApproval: (approvalId: string, approved: boolean) =>
-    req<{ approval_id: string; approved: boolean }>(`/api/approvals/${encodeURIComponent(approvalId)}`, {
+  resolveApproval: (approvalId: string, approved: boolean, remoteId?: string) =>
+    req<{ approval_id: string; approved: boolean }>(`${apiBase(remoteId)}/approvals/${encodeURIComponent(approvalId)}`, {
       method: 'POST',
       body: JSON.stringify({ approved }),
     }),

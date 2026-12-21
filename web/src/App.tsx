@@ -4,42 +4,27 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
   ArrowUp,
-  Bot,
   FileText,
   FolderOpen,
   GitBranch,
-  LogOut,
+  Globe,
   MessageCircle,
-  MessageSquare,
-  Minus,
-  Moon,
-  PanelLeftClose,
   PanelLeftOpen,
   Paperclip,
   Plus,
   Settings,
   SlidersHorizontal,
   Sparkles,
-  Square,
-  Sun,
-  Trash2,
-  Users,
   Wrench,
   X,
 } from 'lucide-react';
 import { api } from './api';
 import type {
   Attachment,
-  AvatarState,
   BotSnapshot,
-  EditedFileTab,
   ExecutionMode,
-  LiveToolEvent,
   Message,
-  PendingApproval,
-  SwarmUpdate,
   TeamConfig,
-  TeamHandoff,
 } from './types';
 import { ProceduralAvatar } from './components/ProceduralAvatar';
 import {
@@ -57,6 +42,10 @@ import { AuthGate } from './components/AuthGate';
 import { SwarmMonitorWindow } from './components/SwarmMonitorWindow';
 import { NewSessionModal } from './components/NewSessionModal';
 import { WorkspaceFilePane } from './components/WorkspaceFilePane';
+import { DesktopTitleBar } from './components/DesktopTitleBar';
+import { CreateBotModal } from './components/CreateBotModal';
+import { AppSidebar, type SidebarTab } from './components/AppSidebar';
+import { useSessionStream } from './hooks/useSessionStream';
 import {
   ELEMENTAL_FLOORS,
   ElementalFloorBackground,
@@ -75,14 +64,6 @@ declare global {
   }
 }
 
-type SidebarTab = 'bots' | 'teams' | 'sessions';
-
-type LiveSegment =
-  | { kind: 'reasoning'; id: string; text: string }
-  | { kind: 'text'; id: string; text: string }
-  | { kind: 'tool'; tool: LiveToolEvent }
-  | { kind: 'handoff'; id: string; handoff: TeamHandoff };
-
 export default function App() {
   const qc = useQueryClient();
   const [dark, setDark] = useState<boolean>(() => {
@@ -97,6 +78,7 @@ export default function App() {
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>('bots');
   const [selectedBotId, setSelectedBotId] = useState<string>('');
   const [activeSessionId, setActiveSessionId] = useState<string>('');
+  const [activeRemoteId, setActiveRemoteId] = useState<string>('');
   const [studioBot, setStudioBot] = useState<BotSnapshot | null>(null);
   const [discordBot, setDiscordBot] = useState<BotSnapshot | null>(null);
   const [teamModalOpen, setTeamModalOpen] = useState(false);
@@ -104,9 +86,6 @@ export default function App() {
   const [newSessionModalOpen, setNewSessionModalOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [creatingBot, setCreatingBot] = useState(false);
-  const [newBotId, setNewBotId] = useState('');
-  const [newBotName, setNewBotName] = useState('');
-  const [newBotSoul, setNewBotSoul] = useState('');
 
   // Konami Code Elemental Dragon-Lair Floor Easter Egg
   const [activeFloor, setActiveFloor] = useState<ElementalFloor | null>(null);
@@ -147,20 +126,7 @@ export default function App() {
   const [dragOverComposer, setDragOverComposer] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Live SSE streaming state per active session (ordered chronologically!)
-  const [avatarStates, setAvatarStates] = useState<Record<string, AvatarState>>({});
-  const [liveSegments, setLiveSegments] = useState<LiveSegment[]>([]);
-  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
-  const [swarmUpdates, setSwarmUpdates] = useState<SwarmUpdate[]>([]);
-  const [teamHandoffs, setTeamHandoffs] = useState<TeamHandoff[]>([]);
   const [swarmWindowOpen, setSwarmWindowOpen] = useState(false);
-  const [editedFileTabs, setEditedFileTabs] = useState<EditedFileTab[]>([]);
-  const [activeFileTabPath, setActiveFileTabPath] = useState('');
-  const [filePaneOpen, setFilePaneOpen] = useState(false);
-  const filePaneDismissedRef = useRef(false);
-  const [streamError, setStreamError] = useState('');
-  const [isStreaming, setIsStreaming] = useState(false);
-
   const bottomRef = useRef<HTMLDivElement>(null);
   const isDesktop = typeof window !== 'undefined' && Boolean(window.__tiamatDesktop);
 
@@ -184,20 +150,74 @@ export default function App() {
 
   const providersQuery = useQuery({
     queryKey: ['providers'],
-    queryFn: api.getProviders,
+    queryFn: () => api.getProviders(),
     enabled: isAuthenticated,
+  });
+
+  const remotesQuery = useQuery({
+    queryKey: ['remotes'],
+    queryFn: api.listRemotes,
+    enabled: isAuthenticated,
+  });
+
+  const remotes = remotesQuery.data?.remotes ?? [];
+
+  const remoteProvidersQuery = useQuery({
+    queryKey: ['providers', activeRemoteId],
+    queryFn: () => api.getProviders(activeRemoteId),
+    enabled: isAuthenticated && !!activeRemoteId,
   });
 
   const botsQuery = useQuery({
     queryKey: ['bots'],
-    queryFn: api.listBots,
+    queryFn: () => api.listBots(),
     enabled: isAuthenticated,
+  });
+
+  const remoteBotsQuery = useQuery({
+    queryKey: ['remote-bots', remotes.map((r) => `${r.id}:${r.status}`).join(',')],
+    queryFn: async () => {
+      const results = await Promise.all(
+        remotes
+          .filter((r) => r.status === 'connected')
+          .map(async (r) => {
+            try {
+              const res = await api.listBots(r.id);
+              return (res.bots ?? []).map((b) => ({ ...b, remote_id: r.id, remote_name: r.name }));
+            } catch {
+              return [] as BotSnapshot[];
+            }
+          })
+      );
+      return results.flat();
+    },
+    enabled: isAuthenticated && remotes.length > 0,
   });
 
   const sessionsQuery = useQuery({
     queryKey: ['sessions'],
     queryFn: () => api.listSessions(),
     enabled: isAuthenticated,
+  });
+
+  const remoteSessionsQuery = useQuery({
+    queryKey: ['remote-sessions', remotes.map((r) => `${r.id}:${r.status}`).join(',')],
+    queryFn: async () => {
+      const results = await Promise.all(
+        remotes
+          .filter((r) => r.status === 'connected')
+          .map(async (r) => {
+            try {
+              const res = await api.listSessions(undefined, r.id);
+              return (res.sessions ?? []).map((s) => ({ ...s, remote_id: r.id, remote_name: r.name }));
+            } catch {
+              return [];
+            }
+          })
+      );
+      return results.flat();
+    },
+    enabled: isAuthenticated && remotes.length > 0,
   });
 
   const teamsQuery = useQuery({
@@ -207,28 +227,41 @@ export default function App() {
   });
 
   const activeSessionQuery = useQuery({
-    queryKey: ['session', activeSessionId],
-    queryFn: () => api.getSession(activeSessionId),
+    queryKey: ['session', activeRemoteId, activeSessionId],
+    queryFn: () => api.getSession(activeSessionId, activeRemoteId || undefined),
     enabled: isAuthenticated && !!activeSessionId,
   });
 
   const sessionTracesQuery = useQuery({
-    queryKey: ['session-traces', activeSessionId],
-    queryFn: () => api.listSessionTraces(activeSessionId),
+    queryKey: ['session-traces', activeRemoteId, activeSessionId],
+    queryFn: () => api.listSessionTraces(activeSessionId, activeRemoteId || undefined),
     enabled: isAuthenticated && !!activeSessionId,
   });
 
   const mcpToolsQuery = useQuery({
     queryKey: ['mcp-tools', selectedBotId],
     queryFn: () => api.listMCPTools(selectedBotId || undefined),
-    enabled: isAuthenticated,
+    enabled: isAuthenticated && !activeRemoteId,
   });
 
   const bots = botsQuery.data?.bots ?? [];
+  const remoteBots = remoteBotsQuery.data ?? [];
   const teams = teamsQuery.data?.teams ?? [];
-  const sessions = sessionsQuery.data?.sessions ?? [];
+  const sessions = useMemo(() => {
+    const local = sessionsQuery.data?.sessions ?? [];
+    const remote = remoteSessionsQuery.data ?? [];
+    return [...local, ...remote].sort(
+      (a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime()
+    );
+  }, [sessionsQuery.data?.sessions, remoteSessionsQuery.data]);
   const providers = providersQuery.data?.providers ?? [];
   const defaults = providersQuery.data?.defaults ?? { provider: '', model: '', theme: 'light' };
+  const activeProviders = activeRemoteId ? remoteProvidersQuery.data?.providers ?? [] : providers;
+  const activeDefaults = activeRemoteId ? remoteProvidersQuery.data?.defaults ?? defaults : defaults;
+  const activeRemote = useMemo(
+    () => (activeRemoteId ? remotes.find((r) => r.id === activeRemoteId) : undefined),
+    [remotes, activeRemoteId]
+  );
 
   // Sync saved theme preference from backend config.yaml on initial load
   useEffect(() => {
@@ -256,10 +289,13 @@ export default function App() {
     await qc.invalidateQueries({ queryKey: ['bots'] });
   };
 
-  const activeBot = useMemo(
-    () => bots.find((b) => b.id === (activeSessionQuery.data?.session.bot_id || selectedBotId)),
-    [bots, activeSessionQuery.data?.session.bot_id, selectedBotId]
-  );
+  const activeBot = useMemo(() => {
+    const targetId = activeSessionQuery.data?.session.bot_id || selectedBotId;
+    if (activeRemoteId) {
+      return remoteBots.find((b) => b.remote_id === activeRemoteId && b.id === targetId);
+    }
+    return bots.find((b) => b.id === targetId);
+  }, [bots, remoteBots, activeRemoteId, activeSessionQuery.data?.session.bot_id, selectedBotId]);
 
   const activeTeam = useMemo(() => {
     const tid = activeSessionQuery.data?.session.team_id;
@@ -273,10 +309,10 @@ export default function App() {
     return map;
   }, [bots]);
 
-  // Strictly only models from configured providers with auto-detected models
+  // Strictly only models from configured providers with auto-detected models (switches to remote providers when chatting remotely)
   const modelOptions = useMemo(() => {
     const out: { provider: string; model: string; label: string }[] = [];
-    for (const p of providers) {
+    for (const p of activeProviders) {
       if (!p.configured) continue;
       for (const m of p.models ?? []) {
         out.push({
@@ -287,7 +323,7 @@ export default function App() {
       }
     }
     return out;
-  }, [providers]);
+  }, [activeProviders]);
 
   // Keep selectedProvider/selectedModel valid against configured models
   useEffect(() => {
@@ -301,245 +337,72 @@ export default function App() {
     );
     if (!stillValid) {
       const defMatch = modelOptions.find(
-        (o) => o.provider === defaults.provider && o.model === defaults.model
+        (o) => o.provider === activeDefaults.provider && o.model === activeDefaults.model
       );
       const pick = defMatch ?? modelOptions[0];
       setSelectedProvider(pick.provider);
       setSelectedModel(pick.model);
     }
-  }, [modelOptions, defaults.provider, defaults.model, selectedProvider, selectedModel]);
+  }, [modelOptions, activeDefaults.provider, activeDefaults.model, selectedProvider, selectedModel]);
 
-  // Connect EventSource for active session
-  useEffect(() => {
-    if (!activeSessionId) return;
-    setLiveSegments([]);
-    setPendingApprovals([]);
-    setSwarmUpdates([]);
-    setTeamHandoffs([]);
-    setEditedFileTabs([]);
-    setActiveFileTabPath('');
-    setFilePaneOpen(false);
-    filePaneDismissedRef.current = false;
-    setStreamError('');
-    setIsStreaming(false);
-
-    const es = new EventSource(`/api/sessions/${encodeURIComponent(activeSessionId)}/stream`);
-
-    es.addEventListener('avatar_state', (e) => {
-      const data = JSON.parse((e as MessageEvent).data) as { bot_id: string; state: AvatarState };
-      const key = data.bot_id || '__default__';
-      setAvatarStates((prev) => ({ ...prev, [key]: data.state }));
-      if (data.state === 'thinking' || data.state === 'answering') {
-        setIsStreaming(true);
-      }
-    });
-
-    es.addEventListener('reasoning_delta', (e) => {
-      const data = JSON.parse((e as MessageEvent).data) as { text: string };
-      setLiveSegments((prev) => {
-        const last = prev[prev.length - 1];
-        if (last && last.kind === 'reasoning') {
-          return [...prev.slice(0, -1), { ...last, text: last.text + data.text }];
-        }
-        return [...prev, { kind: 'reasoning', id: `r-${Date.now()}-${prev.length}`, text: data.text }];
-      });
-      setIsStreaming(true);
-    });
-
-    es.addEventListener('content_delta', (e) => {
-      const data = JSON.parse((e as MessageEvent).data) as { text: string };
-      setLiveSegments((prev) => {
-        const last = prev[prev.length - 1];
-        if (last && last.kind === 'text') {
-          return [...prev.slice(0, -1), { ...last, text: last.text + data.text }];
-        }
-        return [...prev, { kind: 'text', id: `t-${Date.now()}-${prev.length}`, text: data.text }];
-      });
-      setIsStreaming(true);
-    });
-
-    es.addEventListener('tool_start', (e) => {
-      const data = JSON.parse((e as MessageEvent).data) as { call_id: string; name: string; args: string };
-      setLiveSegments((prev) => [...prev, { kind: 'tool', tool: { ...data, status: 'running' } }]);
-    });
-
-    es.addEventListener('tool_end', (e) => {
-      const data = JSON.parse((e as MessageEvent).data) as LiveToolEvent;
-      setLiveSegments((prev) =>
-        prev.map((seg) =>
-          seg.kind === 'tool' && seg.tool.call_id === data.call_id
-            ? { kind: 'tool', tool: { ...seg.tool, result: data.result, status: data.status } }
-            : seg
-        )
-      );
-    });
-
-    es.addEventListener('file_edited', (e) => {
-      const data = JSON.parse((e as MessageEvent).data) as { path: string; tool?: string };
-      if (!data.path) return;
-      const now = Date.now();
-      setEditedFileTabs((prev) => {
-        const idx = prev.findIndex((t) => t.path === data.path);
-        if (idx >= 0) {
-          const next = [...prev];
-          next[idx] = { ...next[idx], tool: data.tool || next[idx].tool, updatedAt: now };
-          return next;
-        }
-        return [...prev, { path: data.path, tool: data.tool, updatedAt: now }];
-      });
-      setActiveFileTabPath(data.path);
-      if (!filePaneDismissedRef.current) {
-        setFilePaneOpen(true);
-      }
-    });
-
-    es.addEventListener('approval_required', (e) => {
-      const data = JSON.parse((e as MessageEvent).data) as PendingApproval;
-      setPendingApprovals((prev) => [...prev, data]);
-    });
-
-    es.addEventListener('swarm_update', (e) => {
-      const data = JSON.parse((e as MessageEvent).data) as SwarmUpdate;
-      setSwarmWindowOpen(true);
-      setSwarmUpdates((prev) => {
-        const idx = prev.findIndex((x) => x.trace_id === data.trace_id);
-        if (idx >= 0) {
-          const next = [...prev];
-          next[idx] = data;
-          return next;
-        }
-        return [...prev, data];
-      });
-    });
-
-    es.addEventListener('team_handoff', (e) => {
-      const data = JSON.parse((e as MessageEvent).data) as TeamHandoff;
-      setTeamHandoffs((prev) => [...prev, data]);
-      setLiveSegments((prev) => [
-        ...prev,
-        { kind: 'handoff', id: `h-${Date.now()}-${prev.length}`, handoff: data },
-      ]);
-    });
-
-    es.addEventListener('message_saved', () => {
-      setIsStreaming(false);
-      setLiveSegments([]);
-      setPendingApprovals([]);
-      qc.invalidateQueries({ queryKey: ['session', activeSessionId] });
-      qc.invalidateQueries({ queryKey: ['session-traces', activeSessionId] });
-      qc.invalidateQueries({ queryKey: ['sessions'] });
-    });
-
-    es.addEventListener('error', (e) => {
-      if ((e as MessageEvent).data) {
-        const data = JSON.parse((e as MessageEvent).data) as { error: string };
-        setStreamError(data.error);
-        setIsStreaming(false);
-      }
-    });
-
-    return () => {
-      es.close();
-    };
-  }, [activeSessionId, qc]);
+  const {
+    avatarStates,
+    liveSegments,
+    setLiveSegments,
+    pendingApprovals,
+    setPendingApprovals,
+    swarmUpdates,
+    teamHandoffs,
+    editedFileTabs,
+    activeFileTabPath,
+    setActiveFileTabPath,
+    filePaneOpen,
+    closeFileTab,
+    closeFilePane,
+    openFilePane,
+    streamError,
+    setStreamError,
+    isStreaming,
+  } = useSessionStream(
+    activeSessionId,
+    activeRemoteId,
+    sessionTracesQuery.data?.traces,
+    qc,
+    () => setSwarmWindowOpen(true)
+  );
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [activeSessionQuery.data?.messages, liveSegments, pendingApprovals]);
-
-  // Populate right-edge Files pill from historical session traces (without auto-opening the pane)
-  useEffect(() => {
-    const traces = sessionTracesQuery.data?.traces;
-    if (!activeSessionId || !traces || traces.length === 0) return;
-    const discovered: EditedFileTab[] = [];
-    const seen = new Set<string>();
-    for (const tr of traces) {
-      if (tr.kind !== 'mcp_tool' || tr.status !== 'ok' || !tr.payload_json) continue;
-      try {
-        const p = JSON.parse(tr.payload_json) as { name?: string; args?: string };
-        const name = (p.name || '').toLowerCase();
-        const isEdit =
-          name === 'workspace_write' ||
-          name === 'write_file' ||
-          name === 'edit_file' ||
-          name === 'create_file' ||
-          name === 'save_file' ||
-          name === 'patch_file' ||
-          name === 'write_to_file' ||
-          name.endsWith('_write_file') ||
-          name.endsWith('_edit_file');
-        if (!isEdit || !p.args) continue;
-        const a = JSON.parse(p.args) as Record<string, unknown>;
-        const raw =
-          (typeof a.path === 'string' && a.path) ||
-          (typeof a.file_path === 'string' && a.file_path) ||
-          (typeof a.filepath === 'string' && a.filepath) ||
-          (typeof a.target_file === 'string' && a.target_file) ||
-          '';
-        const norm = raw.trim().replace(/\\/g, '/').replace(/^\.\//, '');
-        if (!norm || norm.startsWith('..') || norm.startsWith('/') || /^[a-zA-Z]:/.test(norm)) continue;
-        if (!seen.has(norm)) {
-          seen.add(norm);
-          discovered.push({
-            path: norm,
-            tool: p.name,
-            updatedAt: new Date(tr.created_at).getTime() || Date.now(),
-          });
-        }
-      } catch {
-        // ignore malformed trace payloads
-      }
-    }
-    if (discovered.length === 0) return;
-    setEditedFileTabs((prev) => {
-      const existing = new Set(prev.map((t) => t.path));
-      const merged = [...prev];
-      for (const d of discovered) {
-        if (!existing.has(d.path)) {
-          merged.push(d);
-        }
-      }
-      return merged;
-    });
-    setActiveFileTabPath((prev) => prev || discovered[discovered.length - 1].path);
-  }, [activeSessionId, sessionTracesQuery.data?.traces]);
-
-  const handleCreateBot = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newBotId.trim()) return;
-    const created = await api.createBot({
-      id: newBotId.trim().toLowerCase().replace(/[^a-z0-9-_]/g, '-'),
-      name: newBotName.trim() || newBotId.trim(),
-      soul: newBotSoul.trim() || undefined,
-    });
-    setCreatingBot(false);
-    setNewBotId('');
-    setNewBotName('');
-    setNewBotSoul('');
-    setSelectedBotId(created.id);
-    await qc.invalidateQueries({ queryKey: ['bots'] });
-  };
-
-  const handleStartNewSession = async (botId?: string) => {
+  const handleStartNewSession = async (botId?: string, remoteId?: string) => {
     const targetBot = botId ?? selectedBotId;
-    const sess = await api.createSession({
-      bot_id: targetBot || undefined,
-      kind: 'bot_chat',
-      title: 'New Session',
-      workspace_dir: pendingWorkspaceDir || undefined,
-    });
+    const targetRemote = remoteId ?? '';
+    const sess = await api.createSession(
+      {
+        bot_id: targetBot || undefined,
+        kind: 'bot_chat',
+        title: 'New Session',
+        workspace_dir: !targetRemote && pendingWorkspaceDir ? pendingWorkspaceDir : undefined,
+      },
+      targetRemote || undefined
+    );
+    setActiveRemoteId(targetRemote);
+    setSelectedBotId(targetBot || '');
     setActiveSessionId(sess.id);
-    await qc.invalidateQueries({ queryKey: ['sessions'] });
+    await qc.invalidateQueries({ queryKey: [targetRemote ? 'remote-sessions' : 'sessions'] });
   };
 
-  const handleOpenBotMeta = async (botId: string) => {
+  const handleOpenBotMeta = async (botId: string, remoteId?: string) => {
+    const targetRemote = remoteId ?? '';
+    setActiveRemoteId(targetRemote);
     setSelectedBotId(botId);
-    const metaSess = await api.openBotMetaSession(botId);
+    const metaSess = await api.openBotMetaSession(botId, targetRemote || undefined);
     setActiveSessionId(metaSess.id);
-    await qc.invalidateQueries({ queryKey: ['sessions'] });
+    await qc.invalidateQueries({ queryKey: [targetRemote ? 'remote-sessions' : 'sessions'] });
   };
 
   const handleOpenTeamMeta = async (teamId: string) => {
+    setActiveRemoteId('');
     const metaSess = await api.openTeamMetaSession(teamId);
     setActiveSessionId(metaSess.id);
     await qc.invalidateQueries({ queryKey: ['sessions'] });
@@ -620,15 +483,18 @@ export default function App() {
 
     let sid = activeSessionId;
     if (!sid) {
-      const sess = await api.createSession({
-        bot_id: selectedBotId || undefined,
-        kind: 'bot_chat',
-        title: (text || pendingFiles[0]?.file.name || 'New Session').slice(0, 50),
-        workspace_dir: pendingWorkspaceDir || undefined,
-      });
+      const sess = await api.createSession(
+        {
+          bot_id: selectedBotId || undefined,
+          kind: 'bot_chat',
+          title: (text || pendingFiles[0]?.file.name || 'New Session').slice(0, 50),
+          workspace_dir: !activeRemoteId && pendingWorkspaceDir ? pendingWorkspaceDir : undefined,
+        },
+        activeRemoteId || undefined
+      );
       sid = sess.id;
       setActiveSessionId(sid);
-      await qc.invalidateQueries({ queryKey: ['sessions'] });
+      await qc.invalidateQueries({ queryKey: [activeRemoteId ? 'remote-sessions' : 'sessions'] });
     }
 
     let uploaded: Attachment[] = [];
@@ -636,7 +502,7 @@ export default function App() {
       setUploadingFiles(true);
       try {
         for (const pf of pendingFiles) {
-          const att = await api.uploadAttachment(sid, pf.file);
+          const att = await api.uploadAttachment(sid, pf.file, activeRemoteId || undefined);
           uploaded.push(att);
           if (pf.previewUrl) URL.revokeObjectURL(pf.previewUrl);
         }
@@ -653,19 +519,23 @@ export default function App() {
     setInput('');
     setStreamError('');
     setLiveSegments([]);
-    await api.sendMessage(sid, {
-      content: text,
-      provider: selectedProvider,
-      model: selectedModel,
-      reasoning_effort: effortLevel || undefined,
-      execution_mode: defaults.execution_mode || 'external_only',
-      attachments: uploaded.length > 0 ? uploaded : undefined,
-    });
-    await qc.invalidateQueries({ queryKey: ['session', sid] });
+    await api.sendMessage(
+      sid,
+      {
+        content: text,
+        provider: selectedProvider,
+        model: selectedModel,
+        reasoning_effort: effortLevel || undefined,
+        execution_mode: activeDefaults.execution_mode || 'external_only',
+        attachments: uploaded.length > 0 ? uploaded : undefined,
+      },
+      activeRemoteId || undefined
+    );
+    await qc.invalidateQueries({ queryKey: ['session', activeRemoteId, sid] });
   };
 
   const handleApproval = async (approvalId: string, approved: boolean) => {
-    await api.resolveApproval(approvalId, approved);
+    await api.resolveApproval(approvalId, approved, activeRemoteId || undefined);
     setPendingApprovals((prev) => prev.filter((a) => a.approval_id !== approvalId));
   };
 
@@ -720,407 +590,80 @@ export default function App() {
 
       {/* Custom Integrated Titlebar (for frameless native desktop window) */}
       {isDesktop && (
-        <div
-          onMouseDown={(e) => {
-            if (e.button === 0 && !(e.target as HTMLElement).closest('button')) {
-              window.tiamatStartDrag?.();
-            }
-          }}
-          onDoubleClick={(e) => {
-            if (!(e.target as HTMLElement).closest('button')) {
-              window.tiamatToggleMaximize?.();
-            }
-          }}
-          className="relative z-10 flex h-9 shrink-0 select-none items-center justify-between border-b border-[var(--border)] bg-[var(--surface)]/85 px-3 backdrop-blur-sm"
-        >
-          <div className="flex items-center gap-2">
-            <img src="/logo.png" alt="Tiamat" className="h-4 w-4 object-contain pointer-events-none" />
-            <span className="font-serif text-sm tracking-wide pointer-events-none">Tiamat Harness</span>
-            {activeFloorMeta && (
-              <button
-                type="button"
-                onClick={() => setActiveFloor(null)}
-                title="Clear elemental floor"
-                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium cursor-pointer ${activeFloorMeta.badgeClass}`}
-              >
-                {activeFloorMeta.label}
-                <X className="h-2.5 w-2.5" />
-              </button>
-            )}
-          </div>
-          <div className="flex items-center gap-0.5">
-            <button
-              type="button"
-              onClick={() => window.tiamatMinimize?.()}
-              className="flex h-7 w-8 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] transition-colors cursor-pointer"
-              aria-label="Minimize"
-            >
-              <Minus className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => window.tiamatToggleMaximize?.()}
-              className="flex h-7 w-8 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] transition-colors cursor-pointer"
-              aria-label="Maximize"
-            >
-              <Square className="h-3 w-3" />
-            </button>
-            <button
-              type="button"
-              onClick={() => window.tiamatClose?.()}
-              className="flex h-7 w-8 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-rose-500 hover:text-white transition-colors cursor-pointer"
-              aria-label="Close"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </div>
+        <DesktopTitleBar
+          activeFloorMeta={activeFloorMeta}
+          onClearFloor={() => setActiveFloor(null)}
+        />
       )}
 
       {/* Main Workspace */}
       <div className="relative z-10 flex flex-1 min-h-0 overflow-hidden">
         {/* Collapsible Left Sidebar */}
         {sidebarOpen && (
-          <aside className="flex w-72 shrink-0 flex-col border-r border-[var(--border)] bg-[var(--surface)]/70">
-            <div className="flex items-center justify-between px-4 py-3.5 border-b border-[var(--border)]">
-              <div className="flex items-center gap-2.5">
-                <img src="/logo.png" alt="Tiamat Harness" className="h-7 w-7 object-contain" />
-                <span className="font-serif text-xl tracking-tight">Tiamat</span>
-              </div>
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => setSettingsOpen(true)}
-                  className="rounded-lg p-1.5 text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] cursor-pointer"
-                  title="Settings & API Providers"
-                >
-                  <Settings className="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={handleToggleTheme}
-                  className="rounded-lg p-1.5 text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] cursor-pointer"
-                  title="Toggle theme"
-                >
-                  {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSidebarOpen(false)}
-                  className="rounded-lg p-1.5 text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] cursor-pointer"
-                  title="Collapse sidebar"
-                >
-                  <PanelLeftClose className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-
-            {/* Sidebar Tabs */}
-            <div className="grid grid-cols-3 gap-1 p-2 border-b border-[var(--border)] text-xs">
-              {(
-                [
-                  { id: 'bots', label: 'Bots', icon: Bot },
-                  { id: 'teams', label: 'Teams', icon: Users },
-                  { id: 'sessions', label: 'Sessions', icon: MessageSquare },
-                ] as const
-              ).map(({ id, label, icon: Icon }) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setSidebarTab(id)}
-                  className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-medium transition-colors cursor-pointer ${
-                    sidebarTab === id
-                      ? 'bg-[var(--surface-subtle)] text-[var(--ink)]'
-                      : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
-                  }`}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                  {label}
-                </button>
-              ))}
-            </div>
-
-            {/* Sidebar Content */}
-            <div className="flex-1 overflow-y-auto p-3 space-y-1.5">
-              {sidebarTab === 'bots' && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => setCreatingBot(true)}
-                    className="mb-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-[var(--border)] py-2 text-xs font-medium text-[var(--ink-muted)] hover:border-[var(--ink)] hover:text-[var(--ink)] transition-colors cursor-pointer"
-                  >
-                    <Plus className="h-3.5 w-3.5" /> New Bot
-                  </button>
-                  {bots.length === 0 && (
-                    <p className="px-2 py-6 text-center text-xs text-[var(--ink-muted)]">
-                      No bots yet. Create your first persistent bot to begin.
-                    </p>
-                  )}
-                  {bots.map((b) => {
-                    const st = avatarStates[b.id] || 'idle';
-                    const selected = selectedBotId === b.id;
-                    return (
-                      <div
-                        key={b.id}
-                        onClick={() => handleOpenBotMeta(b.id)}
-                        title={`Open Meta Session with ${b.config.name} (knows all your sessions)`}
-                        className={`group flex items-center gap-2.5 rounded-xl px-2.5 py-2 cursor-pointer transition-colors ${
-                          selected ? 'bg-[var(--surface-subtle)]' : 'hover:bg-[var(--surface-subtle)]/60'
-                        }`}
-                      >
-                        <ProceduralAvatar
-                          botId={b.id}
-                          palette={b.config.avatar?.palette}
-                          head={b.config.avatar?.head}
-                          eyes={b.config.avatar?.eyes}
-                          state={st}
-                          size={32}
-                        />
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            <span className="truncate text-sm font-medium">{b.config.name}</span>
-                            {b.config.discord?.enabled && (
-                              <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 dark:text-indigo-300">
-                                Discord
-                              </span>
-                            )}
-                          </div>
-                          <div className="truncate font-mono text-[11px] text-[var(--ink-muted)]">{b.id}</div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            setStudioBot(b);
-                          }}
-                          title="Open Bot Studio"
-                          className="opacity-0 group-hover:opacity-100 rounded-lg p-1.5 text-[var(--ink-muted)] hover:bg-[var(--surface)] hover:text-[var(--ink)] transition-opacity cursor-pointer"
-                        >
-                          <SlidersHorizontal className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            handleStartNewSession(b.id);
-                          }}
-                          title="New chat with this bot"
-                          className="opacity-0 group-hover:opacity-100 rounded-lg p-1.5 text-[var(--ink-muted)] hover:bg-[var(--surface)] hover:text-[var(--ink)] transition-opacity cursor-pointer"
-                        >
-                          <Plus className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            if (window.confirm(`Delete bot "${b.config.name}"? This removes ~/.tiamat/bots/${b.id}.`)) {
-                              handleDeleteBot(b.id);
-                            }
-                          }}
-                          title="Delete bot"
-                          className="opacity-0 group-hover:opacity-100 rounded-lg p-1.5 text-[var(--ink-muted)] hover:bg-[var(--surface)] hover:text-rose-500 transition-opacity cursor-pointer"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    );
-                  })}
-                </>
-              )}
-
-              {sidebarTab === 'teams' && (
-                <>
-                  <button
-                    type="button"
-                    disabled={bots.length < 2}
-                    onClick={() => {
-                      setEditingTeam(null);
-                      setTeamModalOpen(true);
-                    }}
-                    className="mb-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-[var(--border)] py-2 text-xs font-medium text-[var(--ink-muted)] hover:border-[var(--ink)] hover:text-[var(--ink)] disabled:opacity-40 transition-colors cursor-pointer"
-                  >
-                    <Plus className="h-3.5 w-3.5" /> New Team (2+ bots)
-                  </button>
-                  {teams.length === 0 && (
-                    <p className="px-2 py-6 text-center text-xs text-[var(--ink-muted)]">
-                      Create at least 2 bots to form a collaborative Team.
-                    </p>
-                  )}
-                  {teams.map((t) => (
-                    <div
-                      key={t.id}
-                      onClick={() => handleOpenTeamMeta(t.id)}
-                      title={`Open Meta Session with ${t.name} (knows all your team sessions)`}
-                      className="group flex items-center gap-2.5 rounded-xl px-2.5 py-2 cursor-pointer hover:bg-[var(--surface-subtle)]/70 transition-colors"
-                    >
-                      <div className="min-w-0 flex-1 space-y-1.5">
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="truncate text-sm font-medium">{t.name}</span>
-                          <div className="flex items-center gap-0.5 shrink-0">
-                            <button
-                              type="button"
-                              onClick={async (ev) => {
-                                ev.stopPropagation();
-                                const sess = await api.createSession({
-                                  kind: 'team',
-                                  team_id: t.id,
-                                  title: t.name,
-                                  workspace_dir: pendingWorkspaceDir || undefined,
-                                });
-                                setActiveSessionId(sess.id);
-                                qc.invalidateQueries({ queryKey: ['sessions'] });
-                              }}
-                              title="New regular team chat"
-                              className="opacity-0 group-hover:opacity-100 rounded-lg p-1 text-[var(--ink-muted)] hover:bg-[var(--surface)] hover:text-[var(--ink)] transition-opacity cursor-pointer"
-                            >
-                              <Plus className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(ev) => {
-                                ev.stopPropagation();
-                                setEditingTeam(t);
-                                setTeamModalOpen(true);
-                              }}
-                              title="Edit team members & leader"
-                              className="opacity-0 group-hover:opacity-100 rounded-lg p-1 text-[var(--ink-muted)] hover:bg-[var(--surface)] hover:text-[var(--ink)] transition-opacity cursor-pointer"
-                            >
-                              <SlidersHorizontal className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={async (ev) => {
-                                ev.stopPropagation();
-                                if (window.confirm(`Delete team "${t.name}"?`)) {
-                                  await api.deleteTeam(t.id);
-                                  qc.invalidateQueries({ queryKey: ['teams'] });
-                                }
-                              }}
-                              title="Delete team"
-                              className="opacity-0 group-hover:opacity-100 rounded-lg p-1 text-[var(--ink-muted)] hover:bg-[var(--surface)] hover:text-rose-500 transition-opacity cursor-pointer"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        </div>
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center -space-x-1.5">
-                            {t.member_bot_ids.map((mid) => {
-                              const mb = botById.get(mid);
-                              const isLeader = t.mode === 'leader' && t.leader_bot_id === mid;
-                              return (
-                                <div
-                                  key={mid}
-                                  title={`${mb?.config.name || mid}${isLeader ? ' (Leader)' : ''}`}
-                                  className={`rounded-full bg-[var(--surface)] p-0.5 ${
-                                    isLeader ? 'ring-1 ring-amber-500/80 z-10' : ''
-                                  }`}
-                                >
-                                  <ProceduralAvatar
-                                    botId={mid}
-                                    palette={mb?.config.avatar?.palette}
-                                    head={mb?.config.avatar?.head}
-                                    eyes={mb?.config.avatar?.eyes}
-                                    state={avatarStates[mid] || 'idle'}
-                                    size={22}
-                                  />
-                                </div>
-                              );
-                            })}
-                          </div>
-                          <span className="truncate font-mono text-[10px] text-[var(--ink-muted)]">
-                            {t.mode}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </>
-              )}
-
-              {sidebarTab === 'sessions' && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => setNewSessionModalOpen(true)}
-                    className="mb-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-[var(--border)] py-2 text-xs font-medium text-[var(--ink-muted)] hover:border-[var(--ink)] hover:text-[var(--ink)] transition-colors cursor-pointer"
-                  >
-                    <Plus className="h-3.5 w-3.5" /> New Session
-                  </button>
-                  {sessions.map((s) => (
-                    <div
-                      key={s.id}
-                      onClick={() => setActiveSessionId(s.id)}
-                      className={`group flex items-center gap-2 rounded-xl px-2.5 py-2 cursor-pointer transition-colors ${
-                        activeSessionId === s.id
-                          ? 'bg-[var(--surface-subtle)]'
-                          : 'hover:bg-[var(--surface-subtle)]/60'
-                      }`}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span className="truncate text-xs font-medium">{s.title || 'Untitled'}</span>
-                          {(s.kind === 'meta_bot' || s.kind === 'meta_team') && (
-                            <span className="rounded bg-purple-500/15 px-1 py-0.5 text-[9px] font-medium text-purple-600 dark:text-purple-300">
-                              Meta
-                            </span>
-                          )}
-                          {s.kind === 'discord' && (
-                            <span className="rounded bg-indigo-500/15 px-1 py-0.5 text-[9px] font-medium text-indigo-600 dark:text-indigo-300">
-                              Discord
-                            </span>
-                          )}
-                          {s.kind === 'heartbeat' && (
-                            <span className="rounded bg-emerald-500/15 px-1 py-0.5 text-[9px] font-medium text-emerald-700 dark:text-emerald-300">
-                              Cron
-                            </span>
-                          )}
-                        </div>
-                        <div className="truncate font-mono text-[10px] text-[var(--ink-muted)]">
-                          {s.bot_id || 'default'}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={async (ev) => {
-                          ev.stopPropagation();
-                          await api.deleteSession(s.id);
-                          if (activeSessionId === s.id) setActiveSessionId('');
-                          qc.invalidateQueries({ queryKey: ['sessions'] });
-                        }}
-                        className="opacity-0 group-hover:opacity-100 rounded p-1 text-[var(--ink-muted)] hover:text-rose-500 cursor-pointer"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  ))}
-                </>
-              )}
-            </div>
-
-            {/* Signed-in User Footer (hidden for passwordless desktop superadmin) */}
-            {currentUser && currentUser.role !== 'superadmin' && (
-              <div className="flex items-center justify-between border-t border-[var(--border)] px-4 py-2.5 text-xs">
-                <div className="min-w-0">
-                  <div className="truncate font-medium">{currentUser.username}</div>
-                  <div className="font-mono text-[10px] text-[var(--ink-muted)]">{currentUser.role}</div>
-                </div>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await api.logout();
-                    setActiveSessionId('');
-                    qc.clear();
-                    qc.invalidateQueries({ queryKey: ['auth-me'] });
-                  }}
-                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] cursor-pointer"
-                  title="Sign out"
-                >
-                  <LogOut className="h-3.5 w-3.5" /> Sign out
-                </button>
-              </div>
-            )}
-          </aside>
+          <AppSidebar
+            dark={dark}
+            sidebarTab={sidebarTab}
+            onChangeTab={setSidebarTab}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onToggleTheme={handleToggleTheme}
+            onCollapse={() => setSidebarOpen(false)}
+            bots={bots}
+            remoteBots={remoteBots}
+            botById={botById}
+            teams={teams}
+            sessions={sessions}
+            avatarStates={avatarStates}
+            selectedBotId={selectedBotId}
+            activeSessionId={activeSessionId}
+            activeRemoteId={activeRemoteId}
+            currentUser={currentUser}
+            onOpenCreateBot={() => setCreatingBot(true)}
+            onOpenBotMeta={handleOpenBotMeta}
+            onOpenBotStudio={(b) => setStudioBot(b)}
+            onStartNewBotSession={handleStartNewSession}
+            onDeleteBot={handleDeleteBot}
+            onOpenCreateTeam={() => {
+              setEditingTeam(null);
+              setTeamModalOpen(true);
+            }}
+            onOpenTeamMeta={handleOpenTeamMeta}
+            onStartNewTeamSession={async (t) => {
+              const sess = await api.createSession({
+                kind: 'team',
+                team_id: t.id,
+                title: t.name,
+                workspace_dir: pendingWorkspaceDir || undefined,
+              });
+              setActiveRemoteId('');
+              setActiveSessionId(sess.id);
+              qc.invalidateQueries({ queryKey: ['sessions'] });
+            }}
+            onEditTeam={(t) => {
+              setEditingTeam(t);
+              setTeamModalOpen(true);
+            }}
+            onDeleteTeam={async (t) => {
+              await api.deleteTeam(t.id);
+              qc.invalidateQueries({ queryKey: ['teams'] });
+            }}
+            onOpenNewSessionModal={() => setNewSessionModalOpen(true)}
+            onSelectSession={(s) => {
+              setActiveRemoteId(s.remote_id || '');
+              setSelectedBotId(s.bot_id || '');
+              setActiveSessionId(s.id);
+            }}
+            onDeleteSession={async (s) => {
+              await api.deleteSession(s.id, s.remote_id || undefined);
+              if (activeSessionId === s.id) setActiveSessionId('');
+              qc.invalidateQueries({ queryKey: [s.remote_id ? 'remote-sessions' : 'sessions'] });
+            }}
+            onSignOut={async () => {
+              await api.logout();
+              setActiveSessionId('');
+              qc.clear();
+              qc.invalidateQueries({ queryKey: ['auth-me'] });
+            }}
+          />
         )}
 
         {/* Main Center Stage */}
@@ -1165,7 +708,7 @@ export default function App() {
               ) : activeBot ? (
                 <button
                   type="button"
-                  onClick={() => handleOpenBotMeta(activeBot.id)}
+                  onClick={() => handleOpenBotMeta(activeBot.id, activeRemoteId || undefined)}
                   title={`Open Meta Session with ${activeBot.config.name}`}
                   className="rounded-full transition-transform hover:scale-105 cursor-pointer"
                 >
@@ -1186,6 +729,11 @@ export default function App() {
                   <h1 className="font-serif text-xl leading-tight">
                     {activeTeam ? activeTeam.name : activeBot ? activeBot.config.name : 'Tiamat Harness'}
                   </h1>
+                  {activeRemote && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-600 dark:text-sky-300">
+                      <Globe className="h-2.5 w-2.5" /> {activeRemote.name}
+                    </span>
+                  )}
                   {(activeSessionQuery.data?.session.kind === 'meta_bot' ||
                     activeSessionQuery.data?.session.kind === 'meta_team') && (
                     <span className="inline-flex items-center gap-1 rounded-full bg-purple-500/15 px-2 py-0.5 text-[10px] font-medium text-purple-600 dark:text-purple-300">
@@ -1239,7 +787,7 @@ export default function App() {
                   <SlidersHorizontal className="h-3.5 w-3.5" /> Edit Team
                 </button>
               )}
-              {!activeTeam && activeBot && (
+              {!activeTeam && activeBot && !activeRemoteId && (
                 <>
                   <button
                     type="button"
@@ -1619,30 +1167,40 @@ export default function App() {
                       <Settings className="h-3 w-3" /> No models configured — Open Settings
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={handlePickWorkspace}
-                    disabled={pickingFolder}
-                    title={activeWorkspaceDir || 'Select workspace folder for this session'}
-                    className={`inline-flex max-w-[180px] items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
-                      activeWorkspaceDir
-                        ? 'border-[var(--ink)]/30 bg-[var(--surface-subtle)] text-[var(--ink)]'
-                        : 'border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
-                    }`}
-                  >
-                    <FolderOpen className="h-3 w-3 shrink-0" />
-                    <span className="truncate">{pickingFolder ? 'Choosing…' : workspaceLabel}</span>
-                    {activeWorkspaceDir && (
-                      <span
-                        role="button"
-                        onClick={handleClearWorkspace}
-                        title="Reset to default bot workspace"
-                        className="ml-0.5 rounded-full p-0.5 hover:bg-[var(--border)]"
-                      >
-                        <X className="h-2.5 w-2.5" />
-                      </span>
-                    )}
-                  </button>
+                  {activeRemoteId ? (
+                    <span
+                      title={`Hosted on ${activeRemote?.name || 'remote server'}`}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-600 dark:text-sky-300"
+                    >
+                      <Globe className="h-3 w-3 shrink-0" />
+                      <span>Remote workspace</span>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handlePickWorkspace}
+                      disabled={pickingFolder}
+                      title={activeWorkspaceDir || 'Select workspace folder for this session'}
+                      className={`inline-flex max-w-[180px] items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                        activeWorkspaceDir
+                          ? 'border-[var(--ink)]/30 bg-[var(--surface-subtle)] text-[var(--ink)]'
+                          : 'border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                      }`}
+                    >
+                      <FolderOpen className="h-3 w-3 shrink-0" />
+                      <span className="truncate">{pickingFolder ? 'Choosing…' : workspaceLabel}</span>
+                      {activeWorkspaceDir && (
+                        <span
+                          role="button"
+                          onClick={handleClearWorkspace}
+                          title="Reset to default bot workspace"
+                          className="ml-0.5 rounded-full p-0.5 hover:bg-[var(--border)]"
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </span>
+                      )}
+                    </button>
+                  )}
                   <select
                     value={defaults.execution_mode || 'external_only'}
                     onChange={async (e) => {
@@ -1679,32 +1237,14 @@ export default function App() {
         {activeSessionId && (
           <WorkspaceFilePane
             sessionId={activeSessionId}
+            remoteId={activeRemoteId || undefined}
             open={filePaneOpen}
             tabs={editedFileTabs}
             activePath={activeFileTabPath}
             onSelectTab={(path) => setActiveFileTabPath(path)}
-            onCloseTab={(path) => {
-              setEditedFileTabs((prev) => {
-                const idx = prev.findIndex((t) => t.path === path);
-                const next = prev.filter((t) => t.path !== path);
-                if (activeFileTabPath === path) {
-                  const fallback = next[Math.min(idx, next.length - 1)]?.path ?? '';
-                  setActiveFileTabPath(fallback);
-                }
-                if (next.length === 0) {
-                  setFilePaneOpen(false);
-                }
-                return next;
-              });
-            }}
-            onClosePane={() => {
-              filePaneDismissedRef.current = true;
-              setFilePaneOpen(false);
-            }}
-            onOpenPane={() => {
-              filePaneDismissedRef.current = false;
-              setFilePaneOpen(true);
-            }}
+            onCloseTab={closeFileTab}
+            onClosePane={closeFilePane}
+            onOpenPane={openFilePane}
           />
         )}
       </div>
@@ -1726,65 +1266,22 @@ export default function App() {
         </div>
       )}
 
+
       {/* Create Bot Modal */}
-      {creatingBot && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-[1px] p-4">
-          <form
-            onSubmit={handleCreateBot}
-            className="w-full max-w-md rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-6 shadow-xl space-y-4"
-          >
-            <h3 className="font-serif text-2xl">Create Persistent Bot</h3>
-            <div className="space-y-1">
-              <label className="text-xs font-medium text-[var(--ink-muted)]">Bot ID (folder name)</label>
-              <input
-                required
-                value={newBotId}
-                onChange={(e) => setNewBotId(e.target.value)}
-                placeholder="researcher-01"
-                className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 font-mono text-sm focus:outline-none"
-              />
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs font-medium text-[var(--ink-muted)]">Display Name</label>
-              <input
-                value={newBotName}
-                onChange={(e) => setNewBotName(e.target.value)}
-                placeholder="Researcher"
-                className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm focus:outline-none"
-              />
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs font-medium text-[var(--ink-muted)]">SOUL.md (optional)</label>
-              <textarea
-                rows={3}
-                value={newBotSoul}
-                onChange={(e) => setNewBotSoul(e.target.value)}
-                placeholder="Calm, analytical researcher who cites every claim."
-                className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm focus:outline-none"
-              />
-            </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setCreatingBot(false)}
-                className="rounded-xl border border-[var(--border)] px-4 py-2 text-xs font-medium cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="rounded-xl bg-[var(--ink)] text-[var(--bg)] px-4 py-2 text-xs font-medium cursor-pointer"
-              >
-                Create Bot
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+      <CreateBotModal
+        open={creatingBot}
+        onClose={() => setCreatingBot(false)}
+        onCreated={(created) => {
+          setSelectedBotId(created.id);
+          qc.invalidateQueries({ queryKey: ['bots'] });
+        }}
+      />
 
       {/* Bot Studio Drawer */}
       <BotStudioDrawer
         bot={studioBot}
+        providers={providers}
+        globalSwarmModels={defaults.swarm_allowed_models ?? []}
         onClose={() => setStudioBot(null)}
         onOpenDiscord={(b) => setDiscordBot(b)}
         onUpdated={(updated) => {
@@ -1849,6 +1346,9 @@ export default function App() {
         onChanged={() => {
           qc.invalidateQueries({ queryKey: ['providers'] });
           qc.invalidateQueries({ queryKey: ['auth-me'] });
+          qc.invalidateQueries({ queryKey: ['remotes'] });
+          qc.invalidateQueries({ queryKey: ['remote-bots'] });
+          qc.invalidateQueries({ queryKey: ['remote-sessions'] });
         }}
       />
     </div>

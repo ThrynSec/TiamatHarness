@@ -91,4 +91,42 @@ func TestSwarmParallelWorkersAndMaxDepth(t *testing.T) {
 	if _, err := runner.Spawn(nestedCtx, "parent-bot", sess.ID, "", SpawnRequest{Role: "ForkBomb", Instructions: "boom"}); err == nil || !strings.Contains(err.Error(), "max_depth") {
 		t.Fatalf("expected max_depth error, got %v", err)
 	}
+
+	// Verify Swarm Allowed Models checklist enforcement
+	runner.SetAllowedModelsResolver(func(botID string) []string {
+		if botID == "custom-bot" {
+			return []string{"mock/fast-model"}
+		}
+		return []string{"mock/m1"}
+	})
+
+	// Allowed model succeeds
+	resOK, err := runner.Spawn(ctx, "parent-bot", sess.ID, "", SpawnRequest{
+		Role:             "Allowed",
+		Instructions:     "check allowed",
+		ProviderOverride: "mock",
+		ModelOverride:    "m1",
+	})
+	if err != nil || resOK.Model != "mock/m1" {
+		t.Fatalf("expected allowed swarm model mock/m1 to succeed, got err=%v res=%+v", err, resOK)
+	}
+
+	// Disallowed model is rejected with a clear error listing allowed models
+	if _, err := runner.Spawn(ctx, "parent-bot", sess.ID, "", SpawnRequest{
+		Role:             "Disallowed",
+		Instructions:     "try forbidden model",
+		ProviderOverride: "mock",
+		ModelOverride:    "expensive-unlisted",
+	}); err == nil || !strings.Contains(err.Error(), "not in the allowed swarm models checklist") {
+		t.Fatalf("expected allowlist rejection, got %v", err)
+	}
+
+	// Defaulting to first allowed model when caller omits overrides
+	resDefault, err := runner.Spawn(ctx, "parent-bot", sess.ID, "", SpawnRequest{
+		Role:         "DefaultAllowed",
+		Instructions: "omit model override",
+	})
+	if err != nil || resDefault.Model != "mock/m1" {
+		t.Fatalf("expected default to first allowed model mock/m1, got err=%v res=%+v", err, resDefault)
+	}
 }

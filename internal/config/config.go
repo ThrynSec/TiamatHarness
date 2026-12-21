@@ -27,8 +27,9 @@ type DefaultsConfig struct {
 	Model             string `yaml:"model" json:"model"`
 	Theme             string `yaml:"theme" json:"theme"`
 	AdminSeeAll       bool   `yaml:"admin_see_all,omitempty" json:"admin_see_all"`
-	ExecutionMode     string `yaml:"execution_mode,omitempty" json:"execution_mode"` // "prompt_each" | "external_only" | "yolo" | "team_lead"
-	MaxToolIterations int    `yaml:"max_tool_iterations,omitempty" json:"max_tool_iterations"`
+	ExecutionMode      string   `yaml:"execution_mode,omitempty" json:"execution_mode"` // "prompt_each" | "external_only" | "yolo" | "team_lead"
+	MaxToolIterations  int      `yaml:"max_tool_iterations,omitempty" json:"max_tool_iterations"`
+	SwarmAllowedModels []string `yaml:"swarm_allowed_models,omitempty" json:"swarm_allowed_models,omitempty"` // ["provider/model", ...]
 }
 
 type ProviderConfig struct {

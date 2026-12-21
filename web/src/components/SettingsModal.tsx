@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, KeyRound, Loader2, RefreshCw, Shield, Trash2, UserPlus, Users, X } from 'lucide-react';
+import { CheckCircle2, GitBranch, Globe, KeyRound, Loader2, RefreshCw, Shield, Trash2, UserPlus, Users, X } from 'lucide-react';
 import { api } from '../api';
-import type { AppDefaults, ExecutionMode, ProviderConfig, User } from '../types';
+import type { AppDefaults, ExecutionMode, ProviderConfig, RemoteServer, User } from '../types';
+import { SwarmModelsChecklist } from './SwarmModelsChecklist';
 
 interface SettingsModalProps {
   open: boolean;
@@ -21,7 +22,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onChanged,
 }) => {
   const canManageUsers = currentUser?.role === 'superadmin' || currentUser?.role === 'admin';
-  const [section, setSection] = useState<'providers' | 'users'>('providers');
+  const [section, setSection] = useState<'providers' | 'swarm' | 'remotes' | 'users'>('providers');
   const [selectedName, setSelectedName] = useState<string>('openai');
   const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [baseUrlDraft, setBaseUrlDraft] = useState('');
@@ -35,6 +36,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [newRole, setNewRole] = useState<'user' | 'admin'>('user');
   const [userMsg, setUserMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
+  // Remote servers state
+  const [remotes, setRemotes] = useState<RemoteServer[]>([]);
+  const [remName, setRemName] = useState('');
+  const [remUrl, setRemUrl] = useState('');
+  const [remUser, setRemUser] = useState('');
+  const [remPass, setRemPass] = useState('');
+  const [remMsg, setRemMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [reauthId, setReauthId] = useState<string | null>(null);
+  const [reauthPass, setReauthPass] = useState('');
+
+  const loadRemotes = () => {
+    api
+      .listRemotes()
+      .then((res) => setRemotes(res.remotes ?? []))
+      .catch(() => {});
+  };
+
   const loadUsers = () => {
     if (!canManageUsers) return;
     api
@@ -46,6 +64,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     if (open && section === 'users') {
       loadUsers();
+    }
+    if (open && section === 'remotes') {
+      loadRemotes();
     }
   }, [open, section]);
 
@@ -187,6 +208,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </button>
                 <button
                   type="button"
+                  onClick={() => setSection('swarm')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 font-medium transition-colors cursor-pointer ${
+                    section === 'swarm'
+                      ? 'bg-[var(--ink)] text-[var(--bg)]'
+                      : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  <GitBranch className="h-3.5 w-3.5" /> Swarm Models
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSection('remotes')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 font-medium transition-colors cursor-pointer ${
+                    section === 'remotes'
+                      ? 'bg-[var(--ink)] text-[var(--bg)]'
+                      : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  <Globe className="h-3.5 w-3.5" /> Remote Servers
+                </button>
+                <button
+                  type="button"
                   onClick={() => setSection('users')}
                   className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 font-medium transition-colors cursor-pointer ${
                     section === 'users'
@@ -208,7 +251,232 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
-        {section === 'users' && canManageUsers ? (
+        {section === 'swarm' && canManageUsers ? (
+          <div className="flex-1 overflow-y-auto p-6 space-y-4">
+            <div className="max-w-3xl space-y-1">
+              <h3 className="text-sm font-semibold">Default Allowed Swarm Models</h3>
+              <p className="text-xs text-[var(--ink-muted)]">
+                Check which models agents are allowed to spawn when using Swarm workers. Individual bots can override this list in Bot Studio.
+              </p>
+            </div>
+            <div className="max-w-3xl">
+              <SwarmModelsChecklist
+                providers={providers}
+                selected={defaults.swarm_allowed_models ?? []}
+                onChange={async (next) => {
+                  try {
+                    await api.updateDefaults({ swarm_allowed_models: next });
+                    onChanged();
+                  } catch (err) {
+                    setStatusMsg({
+                      kind: 'err',
+                      text: err instanceof Error ? err.message : String(err),
+                    });
+                  }
+                }}
+              />
+            </div>
+          </div>
+        ) : section === 'remotes' && canManageUsers ? (
+          <div className="flex-1 overflow-y-auto p-6 space-y-6">
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setBusy(true);
+                setRemMsg(null);
+                try {
+                  await api.connectRemote({
+                    name: remName.trim() || undefined,
+                    base_url: remUrl.trim(),
+                    username: remUser.trim(),
+                    password: remPass,
+                  });
+                  setRemName('');
+                  setRemUrl('');
+                  setRemUser('');
+                  setRemPass('');
+                  setRemMsg({ kind: 'ok', text: 'Connected! Remote bots now appear in your sidebar.' });
+                  loadRemotes();
+                  onChanged();
+                } catch (err) {
+                  setRemMsg({ kind: 'err', text: err instanceof Error ? err.message : String(err) });
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4 max-w-2xl"
+            >
+              <div className="flex items-center gap-2 text-sm font-semibold">
+                <Globe className="h-4 w-4" /> Connect Remote Tiamat Server
+              </div>
+              <p className="text-xs text-[var(--ink-muted)]">
+                Sign in with your account on a remote Tiamat webapp. Only the authenticated session token is saved locally — your password is never stored.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-medium text-[var(--ink-muted)] mb-1">Server Label (optional)</label>
+                  <input
+                    value={remName}
+                    onChange={(e) => setRemName(e.target.value)}
+                    placeholder="Home Server"
+                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-[var(--ink-muted)] mb-1">Server URL</label>
+                  <input
+                    required
+                    value={remUrl}
+                    onChange={(e) => setRemUrl(e.target.value)}
+                    placeholder="https://tiamat.example.com"
+                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 font-mono text-xs focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-[var(--ink-muted)] mb-1">Username</label>
+                  <input
+                    required
+                    value={remUser}
+                    onChange={(e) => setRemUser(e.target.value)}
+                    placeholder="your-username"
+                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-[var(--ink-muted)] mb-1">Password</label>
+                  <input
+                    required
+                    type="password"
+                    value={remPass}
+                    onChange={(e) => setRemPass(e.target.value)}
+                    placeholder="••••••••"
+                    className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs focus:outline-none"
+                  />
+                </div>
+              </div>
+              {remUrl.trim().startsWith('http://') && !remUrl.includes('localhost') && !remUrl.includes('127.0.0.1') && (
+                <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                  Warning: Using plain HTTP over the internet sends credentials unencrypted. Prefer HTTPS.
+                </p>
+              )}
+              {remMsg && (
+                <p className={`text-xs ${remMsg.kind === 'ok' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500'}`}>
+                  {remMsg.text}
+                </p>
+              )}
+              <button
+                type="submit"
+                disabled={busy}
+                className="rounded-xl bg-[var(--ink)] px-4 py-2 text-xs font-medium text-[var(--bg)] hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              >
+                {busy ? 'Connecting…' : 'Connect & Sign In'}
+              </button>
+            </form>
+
+            <div className="max-w-2xl space-y-2">
+              <div className="text-xs font-semibold text-[var(--ink-muted)]">Connected Servers ({remotes.length})</div>
+              {remotes.length === 0 ? (
+                <p className="text-xs text-[var(--ink-muted)]">No remote Tiamat servers connected yet.</p>
+              ) : (
+                remotes.map((r) => (
+                  <div
+                    key={r.id}
+                    className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-medium truncate">{r.name}</span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                              r.status === 'connected'
+                                ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                                : r.status === 'auth_expired'
+                                ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                                : 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                            }`}
+                          >
+                            {r.status === 'connected'
+                              ? 'Connected'
+                              : r.status === 'auth_expired'
+                              ? 'Session Expired'
+                              : 'Offline'}
+                          </span>
+                        </div>
+                        <div className="font-mono text-[11px] text-[var(--ink-muted)] truncate">
+                          {r.username} @ {r.base_url}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReauthId(reauthId === r.id ? null : r.id);
+                            setReauthPass('');
+                          }}
+                          className="rounded-lg border border-[var(--border)] px-2.5 py-1 text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
+                        >
+                          Re-sign in
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (window.confirm(`Disconnect from "${r.name}"?`)) {
+                              await api.deleteRemote(r.id);
+                              loadRemotes();
+                              onChanged();
+                            }
+                          }}
+                          title="Disconnect remote server"
+                          className="rounded-lg p-1.5 text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-rose-500 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                    {reauthId === r.id && (
+                      <form
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          setBusy(true);
+                          setRemMsg(null);
+                          try {
+                            await api.reauthRemote(r.id, { username: r.username, password: reauthPass });
+                            setReauthId(null);
+                            setReauthPass('');
+                            loadRemotes();
+                            onChanged();
+                          } catch (err) {
+                            setRemMsg({ kind: 'err', text: err instanceof Error ? err.message : String(err) });
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                        className="flex items-center gap-2 pt-1"
+                      >
+                        <input
+                          required
+                          type="password"
+                          value={reauthPass}
+                          onChange={(e) => setReauthPass(e.target.value)}
+                          placeholder={`Password for ${r.username}`}
+                          className="flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          disabled={busy}
+                          className="rounded-lg bg-[var(--ink)] px-3 py-1.5 text-xs font-medium text-[var(--bg)] cursor-pointer"
+                        >
+                          Sign In
+                        </button>
+                      </form>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        ) : section === 'users' && canManageUsers ? (
           <div className="flex-1 overflow-y-auto p-6 space-y-6">
             {/* Opt-in Admin Privacy Override (OFF by default) */}
             <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 max-w-2xl flex items-center justify-between gap-4">

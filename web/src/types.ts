@@ -48,6 +48,7 @@ export interface BotConfig {
     eyes?: AvatarEyes | string;
   };
   mcp_allowlist?: string[];
+  swarm_allowed_models?: string[];
   discord?: {
     enabled?: boolean;
     muted?: boolean;
@@ -62,6 +63,18 @@ export interface BotSnapshot {
   memory: string;
   skills: string;
   updated_at: string;
+  remote_id?: string;
+  remote_name?: string;
+}
+
+export interface RemoteServer {
+  id: string;
+  name: string;
+  base_url: string;
+  username: string;
+  status: 'connected' | 'auth_expired' | 'unreachable' | string;
+  last_error?: string;
+  last_checked_at?: string;
 }
 
 export interface Session {
@@ -75,6 +88,8 @@ export interface Session {
   parent_session_id?: string;
   created_at: string;
   updated_at: string;
+  remote_id?: string;
+  remote_name?: string;
 }
 
 export interface WorkspaceFileResponse {
@@ -164,6 +179,7 @@ export interface AppDefaults {
   admin_see_all?: boolean;
   execution_mode?: ExecutionMode;
   max_tool_iterations?: number;
+  swarm_allowed_models?: string[];
 }
 
 export interface TeamConfig {

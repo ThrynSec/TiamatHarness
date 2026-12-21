@@ -117,6 +117,36 @@ func (h *Harness) RegisterBuiltinTools(mm *mcp.Manager) {
 	})
 
 	mm.RegisterBuiltin(provider.ToolDefinition{
+		Name:        "manage_memory",
+		Description: "Populate and manage this bot's persistent long-term MEMORY.md across sessions. Use action='add' to save durable facts/preferences/lessons, 'remove' to delete outdated facts, 'replace' to rewrite MEMORY.md, or 'consolidate' to deduplicate and archive older facts into FTS5 search_archive. Automatically hot-reloads and archives overflow facts when MEMORY.md grows beyond 50 items.",
+		Parameters: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"action": {"type": "string", "enum": ["add", "remove", "replace", "consolidate"], "description": "Memory operation to perform (default: add)"},
+				"fact": {"type": "string", "description": "Single durable fact to add (used with action='add')"},
+				"facts": {"type": "array", "items": {"type": "string"}, "description": "Multiple durable facts to add (used with action='add')"},
+				"match": {"type": "string", "description": "Case-insensitive substring of fact(s) to remove (used with action='remove')"},
+				"content": {"type": "string", "description": "Full Markdown content (used with action='replace')"},
+				"max_active": {"type": "integer", "description": "Max active facts to keep in MEMORY.md before archiving overflow to FTS5 (default 50)"}
+			},
+			"required": ["action"]
+		}`),
+	}, false, func(ctx context.Context, botID, sessionID string, args json.RawMessage) (string, error) {
+		var in struct {
+			Action    string   `json:"action"`
+			Fact      string   `json:"fact"`
+			Facts     []string `json:"facts"`
+			Match     string   `json:"match"`
+			Content   string   `json:"content"`
+			MaxActive int      `json:"max_active"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil {
+			return "", err
+		}
+		return h.ManageMemory(ctx, botID, in.Action, in.Fact, in.Facts, in.Match, in.Content, in.MaxActive)
+	})
+
+	mm.RegisterBuiltin(provider.ToolDefinition{
 		Name:        "upgrade_skills",
 		Description: "Self-upgrade this bot's SKILLS.md by appending a new reusable playbook/skill or refining the entire SKILLS.md file. Hot-reloads immediately for future turns.",
 		Parameters: json.RawMessage(`{
@@ -357,8 +387,9 @@ func (h *Harness) BuildCrossSessionDigest(ctx context.Context, metaSess store.Se
 	return sb.String()
 }
 
-// RunPython executes a Python script in isolated mode (-I) with scrubbed environment variables
-// inside the session's active workspace directory with a 30s timeout.
+// RunPython executes a Python script inside an OS-level sandbox (Windows AppContainer with zero
+// network/profile capabilities, or Linux bubblewrap when available) strictly scoped to the
+// session's active workspace directory with a 30s timeout.
 func (h *Harness) RunPython(ctx context.Context, botID, sessionID, code string) (string, error) {
 	if strings.TrimSpace(code) == "" {
 		return "", fmt.Errorf("code is required")
@@ -367,34 +398,149 @@ func (h *Harness) RunPython(ctx context.Context, botID, sessionID, code string) 
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		return "", err
 	}
-	pyBin := "python"
-	if _, err := exec.LookPath(pyBin); err != nil {
-		pyBin = "python3"
-		if _, err2 := exec.LookPath(pyBin); err2 != nil {
+	pyBin, err := exec.LookPath("python")
+	if err != nil {
+		pyBin, err = exec.LookPath("python3")
+		if err != nil {
 			return "", fmt.Errorf("python interpreter not found in PATH")
 		}
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	// -I runs Python in isolated mode; scrub cmd.Env so host API keys/secrets are never leaked.
-	cmd := exec.CommandContext(runCtx, pyBin, "-I", "-c", code)
-	cmd.Dir = workDir
-	cmd.Env = []string{
-		"PATH=" + os.Getenv("PATH"),
-		"SYSTEMROOT=" + os.Getenv("SYSTEMROOT"),
-		"TEMP=" + workDir,
-		"TMP=" + workDir,
-		"HOME=" + workDir,
-	}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return string(out), fmt.Errorf("python exited with error: %w\n%s", err, string(out))
-	}
-	return string(out), nil
+	return h.runPythonSandboxed(runCtx, botID, workDir, pyBin, code)
 }
 
 var heartbeatCronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
+
+// ManageMemory lets a bot autonomously add, remove, replace, or consolidate facts in its
+// persistent MEMORY.md, automatically archiving overflow facts into SQLite FTS5.
+func (h *Harness) ManageMemory(ctx context.Context, botID, action, fact string, facts []string, match, fullContent string, maxActive int) (string, error) {
+	if h.bots == nil || botID == "" {
+		return "", fmt.Errorf("manage_memory requires a persistent bot")
+	}
+	rt, ok := h.bots.Get(botID)
+	if !ok {
+		return "", fmt.Errorf("bot %q not found", botID)
+	}
+	if maxActive <= 0 {
+		maxActive = 50
+	}
+	action = strings.ToLower(strings.TrimSpace(action))
+	if action == "" {
+		action = "add"
+	}
+
+	switch action {
+	case "add":
+		var incoming []string
+		if s := strings.TrimSpace(fact); s != "" {
+			incoming = append(incoming, s)
+		}
+		for _, f := range facts {
+			if s := strings.TrimSpace(f); s != "" {
+				incoming = append(incoming, s)
+			}
+		}
+		if len(incoming) == 0 {
+			return "", fmt.Errorf("fact or facts is required for action='add'")
+		}
+
+		existingLines := strings.Split(rt.Snapshot().Memory, "\n")
+		seen := make(map[string]bool)
+		var active []string
+		for _, raw := range existingLines {
+			trimmed := strings.TrimSpace(raw)
+			if !strings.HasPrefix(trimmed, "- ") {
+				continue
+			}
+			norm := strings.ToLower(trimmed)
+			if !seen[norm] {
+				seen[norm] = true
+				active = append(active, trimmed)
+			}
+		}
+
+		added := 0
+		for _, item := range incoming {
+			clean := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(item), "- "))
+			clean = strings.ReplaceAll(clean, "\r", " ")
+			clean = strings.ReplaceAll(clean, "\n", " ")
+			if clean == "" {
+				continue
+			}
+			bullet := "- " + clean
+			norm := strings.ToLower(bullet)
+			if seen[norm] {
+				continue
+			}
+			seen[norm] = true
+			active = append(active, bullet)
+			added++
+		}
+
+		updated := "# Memory\n\n" + strings.Join(active, "\n") + "\n"
+		if _, err := h.bots.UpdateFile(botID, "MEMORY.md", updated); err != nil {
+			return "", err
+		}
+
+		archived := 0
+		if len(active) > maxActive && h.store != nil {
+			if n, err := h.ConsolidateMemory(ctx, botID, maxActive); err == nil {
+				archived = n
+			}
+		}
+		return fmt.Sprintf("Saved %d new fact(s) to MEMORY.md for bot %q (active: %d, archived to FTS5: %d).", added, botID, min(len(active), maxActive), archived), nil
+
+	case "remove":
+		needle := strings.ToLower(strings.TrimSpace(match))
+		if needle == "" {
+			return "", fmt.Errorf("match is required for action='remove'")
+		}
+		existingLines := strings.Split(rt.Snapshot().Memory, "\n")
+		var kept []string
+		removed := 0
+		for _, raw := range existingLines {
+			trimmed := strings.TrimSpace(raw)
+			if !strings.HasPrefix(trimmed, "- ") {
+				continue
+			}
+			if strings.Contains(strings.ToLower(trimmed), needle) {
+				removed++
+				continue
+			}
+			kept = append(kept, trimmed)
+		}
+		updated := "# Memory\n\n"
+		if len(kept) > 0 {
+			updated += strings.Join(kept, "\n") + "\n"
+		}
+		if _, err := h.bots.UpdateFile(botID, "MEMORY.md", updated); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Removed %d matching fact(s) from MEMORY.md for bot %q (remaining: %d).", removed, botID, len(kept)), nil
+
+	case "replace":
+		body := strings.TrimSpace(fullContent)
+		if body == "" {
+			return "", fmt.Errorf("content is required for action='replace'")
+		}
+		if _, err := h.bots.UpdateFile(botID, "MEMORY.md", body+"\n"); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Replaced MEMORY.md and hot-reloaded for bot %q.", botID), nil
+
+	case "consolidate":
+		archived, err := h.ConsolidateMemory(ctx, botID, maxActive)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Consolidated MEMORY.md for bot %q (%d older fact(s) archived to FTS5).", botID, archived), nil
+
+	default:
+		return "", fmt.Errorf("unsupported action %q (expected add, remove, replace, or consolidate)", action)
+	}
+}
 
 // UpgradeSkills lets a bot autonomously append or refine its own SKILLS.md and hot-reload immediately.
 func (h *Harness) UpgradeSkills(botID, mode, title, content string) (string, error) {
