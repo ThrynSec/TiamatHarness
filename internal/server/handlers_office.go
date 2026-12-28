@@ -84,10 +84,16 @@ type OfficeHeartbeatsStatus struct {
 	LastBotID      string     `json:"last_bot_id,omitempty"`
 }
 
+type officeLaunchToken struct {
+	userID    string
+	expiresAt time.Time
+}
+
 type officeState struct {
 	mu                 sync.RWMutex
 	activeSwarms       map[string]OfficeActiveSwarm
 	recentHandoffs     []OfficeHandoff
+	launchTokens       map[string]officeLaunchToken
 	lastHeartbeatAt    *time.Time
 	lastHeartbeatBotID string
 }
@@ -95,7 +101,72 @@ type officeState struct {
 func newOfficeState() *officeState {
 	return &officeState{
 		activeSwarms: make(map[string]OfficeActiveSwarm),
+		launchTokens: make(map[string]officeLaunchToken),
 	}
+}
+
+func (s *Server) isOfficeEnabled() bool {
+	if s.cfg == nil {
+		return false
+	}
+	distDir := strings.TrimSpace(s.cfg.Server.OfficeDistDir)
+	if distDir == "" {
+		return false
+	}
+	info, err := os.Stat(distDir)
+	return err == nil && info.IsDir()
+}
+
+func (s *Server) handleOfficeLaunchToken(w http.ResponseWriter, r *http.Request) {
+	if !s.isOfficeEnabled() {
+		writeError(w, http.StatusNotFound, "TiamatWork office is not configured")
+		return
+	}
+	caller, ok := currentUser(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	tok, err := generateToken(32)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to generate launch token")
+		return
+	}
+	now := time.Now().UTC()
+	exp := now.Add(60 * time.Second)
+	s.office.mu.Lock()
+	for k, v := range s.office.launchTokens {
+		if now.After(v.expiresAt) {
+			delete(s.office.launchTokens, k)
+		}
+	}
+	s.office.launchTokens[tok] = officeLaunchToken{
+		userID:    caller.ID,
+		expiresAt: exp,
+	}
+	s.office.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"url":        "/office/?office_token=" + tok,
+		"expires_in": 60,
+	})
+}
+
+func (s *Server) consumeOfficeLaunchToken(tok string) (string, bool) {
+	if tok == "" || s.office == nil {
+		return "", false
+	}
+	now := time.Now().UTC()
+	s.office.mu.Lock()
+	entry, ok := s.office.launchTokens[tok]
+	if ok {
+		delete(s.office.launchTokens, tok)
+	}
+	s.office.mu.Unlock()
+	if !ok || now.After(entry.expiresAt) {
+		return "", false
+	}
+	return entry.userID, true
 }
 
 func (s *Server) publishOfficeEvent(evtType string, data map[string]any) {
@@ -533,13 +604,32 @@ func effectivePort(u *url.URL) string {
 }
 
 // officeStaticHandler serves an optional mounted TiamatWork web/dist directory under /office/
-// with SPA fallback to index.html so users get zero-CORS access with shared session cookies.
-func officeStaticHandler(distDir string) http.Handler {
+// with SPA fallback to index.html and single-use ?office_token= session cookie exchange.
+func (s *Server) officeStaticHandler(distDir string) http.Handler {
 	cleanRoot := filepath.Clean(distDir)
 	fsys := os.DirFS(cleanRoot)
 	fileServer := http.StripPrefix("/office", http.FileServer(http.FS(fsys)))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if tok := strings.TrimSpace(r.URL.Query().Get("office_token")); tok != "" {
+			if userID, ok := s.consumeOfficeLaunchToken(tok); ok {
+				if sessionTok, err := generateToken(32); err == nil && s.store != nil {
+					if s.store.CreateAuthSession(r.Context(), sessionTok, userID, 30*24*time.Hour) == nil {
+						http.SetCookie(w, &http.Cookie{
+							Name:     sessionCookieName,
+							Value:    sessionTok,
+							Path:     "/",
+							HttpOnly: true,
+							Secure:   isSecureRequest(r),
+							SameSite: http.SameSiteLaxMode,
+							MaxAge:   30 * 24 * 3600,
+						})
+					}
+				}
+			}
+			http.Redirect(w, r, "/office/", http.StatusFound)
+			return
+		}
 		if r.URL.Path == "/office" {
 			http.Redirect(w, r, "/office/", http.StatusFound)
 			return

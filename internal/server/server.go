@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
-	"os"
 	"path"
 	"strings"
 	"sync"
@@ -413,22 +412,20 @@ func (s *Server) buildRouter() chi.Router {
 			r.Post("/sessions/{id}/regenerate", s.handleRegenerateMessage)
 			r.Get("/sessions/{id}/stream", s.handleSessionStream)
 
-			// Live Office Status & Stream (TiamatWork Integration)
+			// Live Office Status, Stream & Launch Handshake (TiamatWork Integration)
 			r.Get("/office/status", s.handleOfficeStatus)
 			r.Get("/office/stream", s.handleOfficeStream)
+			r.Post("/office/launch-token", s.handleOfficeLaunchToken)
 
 			// Remote Tiamat Servers & Unified Proxy
 			s.registerRemoteRoutes(r)
 		})
 	})
 
-	if s.cfg != nil && strings.TrimSpace(s.cfg.Server.OfficeDistDir) != "" {
-		distDir := strings.TrimSpace(s.cfg.Server.OfficeDistDir)
-		if info, err := os.Stat(distDir); err == nil && info.IsDir() {
-			officeHandler := officeStaticHandler(distDir)
-			r.Handle("/office", officeHandler)
-			r.Handle("/office/*", officeHandler)
-		}
+	if s.isOfficeEnabled() {
+		officeHandler := s.officeStaticHandler(strings.TrimSpace(s.cfg.Server.OfficeDistDir))
+		r.Handle("/office", officeHandler)
+		r.Handle("/office/*", officeHandler)
 	}
 
 	if s.frontend != nil {

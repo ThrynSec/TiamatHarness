@@ -19,6 +19,8 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getAuthMe: () => req<AuthMeResponse>('/api/auth/me'),
+  createOfficeLaunchToken: () =>
+    req<{ url: string; expires_in: number }>('/api/office/launch-token', { method: 'POST' }),
   login: (username: string, password: string) =>
     req<{ authenticated: boolean; user: User }>('/api/auth/login', {
       method: 'POST',

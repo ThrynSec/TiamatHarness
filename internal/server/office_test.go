@@ -311,3 +311,110 @@ func TestConfigurableCORSAndOfficeStaticMount(t *testing.T) {
 		t.Fatalf("expected /office/ CSP to allow 'wasm-unsafe-eval', got %q", csp)
 	}
 }
+
+func TestOfficeLaunchTokenSingleUseAndAuthMeFlag(t *testing.T) {
+	dir := t.TempDir()
+	officeDir := filepath.Join(dir, "office-dist")
+	if err := os.MkdirAll(officeDir, 0o700); err != nil {
+		t.Fatalf("mkdir officeDir: %v", err)
+	}
+	_ = os.WriteFile(filepath.Join(officeDir, "index.html"), []byte("<html>Office</html>"), 0o600)
+
+	// 1. Without office_dist_dir: office_enabled=false and launch-token returns 404
+	cfgOff := config.DefaultConfig(dir)
+	st, err := store.Open(filepath.Join(dir, "tiamat.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	reg, _ := provider.NewRegistry(cfgOff)
+	sOff := New(cfgOff, st, reg)
+	recMeOff := httptest.NewRecorder()
+	sOff.Router().ServeHTTP(recMeOff, httptest.NewRequest(http.MethodGet, "/api/auth/me", nil))
+	if strings.Contains(recMeOff.Body.String(), `"office_enabled":true`) {
+		t.Fatalf("expected office_enabled=false when unconfigured, got %s", recMeOff.Body.String())
+	}
+	recLaunchOff := httptest.NewRecorder()
+	sOff.Router().ServeHTTP(recLaunchOff, httptest.NewRequest(http.MethodPost, "/api/office/launch-token", nil))
+	if recLaunchOff.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for launch-token when office is not configured, got %d", recLaunchOff.Code)
+	}
+
+	// 2. With office_dist_dir configured & auth enabled: superadmin mints single-use token -> cookie -> /api/office/status 200
+	cfgOn := config.DefaultConfig(dir)
+	cfgOn.Server.OfficeDistDir = officeDir
+	sOn := New(cfgOn, st, reg)
+	sOn.EnableAuth("desktop-secret")
+
+	// Create superadmin DB session cookie (simulating WebView2 desktop user)
+	desktopSessionTok := "desktop-sa-tok"
+	if err := st.CreateAuthSession(context.Background(), desktopSessionTok, superadminUser.ID, time.Hour); err != nil {
+		t.Fatalf("CreateAuthSession: %v", err)
+	}
+	saCookie := &http.Cookie{Name: sessionCookieName, Value: desktopSessionTok}
+
+	// /api/auth/me reports office_enabled=true
+	reqMe := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	reqMe.AddCookie(saCookie)
+	recMe := httptest.NewRecorder()
+	sOn.Router().ServeHTTP(recMe, reqMe)
+	if !strings.Contains(recMe.Body.String(), `"office_enabled":true`) {
+		t.Fatalf("expected office_enabled=true, got %s", recMe.Body.String())
+	}
+
+	// Mint launch token
+	reqLaunch := httptest.NewRequest(http.MethodPost, "/api/office/launch-token", nil)
+	reqLaunch.AddCookie(saCookie)
+	recLaunch := httptest.NewRecorder()
+	sOn.Router().ServeHTTP(recLaunch, reqLaunch)
+	if recLaunch.Code != http.StatusOK {
+		t.Fatalf("expected 200 from launch-token, got %d: %s", recLaunch.Code, recLaunch.Body.String())
+	}
+	var launchResp struct {
+		URL       string `json:"url"`
+		ExpiresIn int    `json:"expires_in"`
+	}
+	if err := json.Unmarshal(recLaunch.Body.Bytes(), &launchResp); err != nil {
+		t.Fatalf("decode launch-token response: %v", err)
+	}
+	if !strings.HasPrefix(launchResp.URL, "/office/?office_token=") || launchResp.ExpiresIn != 60 {
+		t.Fatalf("unexpected launch response: %+v", launchResp)
+	}
+
+	// External browser visits launch URL -> 302 to /office/ with fresh tiamat_session cookie
+	recExchange := httptest.NewRecorder()
+	sOn.Router().ServeHTTP(recExchange, httptest.NewRequest(http.MethodGet, launchResp.URL, nil))
+	if recExchange.Code != http.StatusFound || recExchange.Header().Get("Location") != "/office/" {
+		t.Fatalf("expected 302 redirect to /office/, got %d loc=%q", recExchange.Code, recExchange.Header().Get("Location"))
+	}
+	var mintedCookie *http.Cookie
+	for _, c := range recExchange.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			mintedCookie = c
+		}
+	}
+	if mintedCookie == nil || mintedCookie.Value == "" || !mintedCookie.HttpOnly {
+		t.Fatalf("expected HttpOnly tiamat_session cookie, got %+v", mintedCookie)
+	}
+
+	// External browser can now call /api/office/status authenticated as superadmin!
+	reqStatus := httptest.NewRequest(http.MethodGet, "/api/office/status", nil)
+	reqStatus.AddCookie(mintedCookie)
+	recStatus := httptest.NewRecorder()
+	sOn.Router().ServeHTTP(recStatus, reqStatus)
+	if recStatus.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/office/status with exchanged cookie, got %d", recStatus.Code)
+	}
+
+	// Replay of the same office_token must NOT mint another cookie (single-use)
+	recReplay := httptest.NewRecorder()
+	sOn.Router().ServeHTTP(recReplay, httptest.NewRequest(http.MethodGet, launchResp.URL, nil))
+	if recReplay.Code != http.StatusFound {
+		t.Fatalf("expected 302 on replayed token, got %d", recReplay.Code)
+	}
+	for _, c := range recReplay.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			t.Fatalf("single-use breach: replayed office_token minted a second session cookie!")
+		}
+	}
+}

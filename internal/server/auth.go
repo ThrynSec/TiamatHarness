@@ -166,15 +166,17 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 	u, ok := s.resolveRequestUser(r)
 	if !ok {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"authenticated": false,
-			"has_web_users": count > 0,
+			"authenticated":  false,
+			"has_web_users":  count > 0,
+			"office_enabled": s.isOfficeEnabled(),
 		})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"authenticated": true,
-		"user":          u,
-		"has_web_users": count > 0,
+		"authenticated":  true,
+		"user":           u,
+		"has_web_users":  count > 0,
+		"office_enabled": s.isOfficeEnabled(),
 	})
 }
 

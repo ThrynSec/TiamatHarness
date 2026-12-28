@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   Bot,
+  ExternalLink,
   Globe,
   LogOut,
   MessageSquare,
@@ -35,6 +36,8 @@ interface Props {
   activeSessionId: string;
   activeRemoteId: string;
   currentUser: User | null;
+  officeEnabled?: boolean;
+  onOpenOffice?: () => void;
   onOpenCreateBot: () => void;
   onOpenBotMeta: (botId: string, remoteId?: string) => void;
   onOpenBotStudio: (bot: BotSnapshot) => void;
@@ -68,6 +71,8 @@ export const AppSidebar: React.FC<Props> = ({
   activeSessionId,
   activeRemoteId,
   currentUser,
+  officeEnabled = false,
+  onOpenOffice,
   onOpenCreateBot,
   onOpenBotMeta,
   onOpenBotStudio,
@@ -445,6 +450,21 @@ export const AppSidebar: React.FC<Props> = ({
         </>
       )}
     </div>
+
+    {/* Conditional TiamatWork Launch Button (hidden unless server.office_dist_dir is configured) */}
+    {officeEnabled && onOpenOffice && (
+      <div className="border-t border-[var(--border)] px-3 py-2.5">
+        <button
+          type="button"
+          onClick={onOpenOffice}
+          className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer"
+          title="Open TiamatWork isometric dragon office in your browser"
+        >
+          <ExternalLink className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
+          <span>TiamatWork</span>
+        </button>
+      </div>
+    )}
 
     {/* Signed-in User Footer (hidden for passwordless desktop superadmin) */}
     {currentUser && currentUser.role !== 'superadmin' && (

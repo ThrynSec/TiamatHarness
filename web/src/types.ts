@@ -244,5 +244,6 @@ export interface User {
 export interface AuthMeResponse {
   authenticated: boolean;
   has_web_users: boolean;
+  office_enabled?: boolean;
   user?: User;
 }

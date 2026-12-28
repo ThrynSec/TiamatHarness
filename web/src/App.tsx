@@ -67,6 +67,7 @@ declare global {
     tiamatMinimize?: () => void;
     tiamatToggleMaximize?: () => void;
     tiamatClose?: () => void;
+    tiamatOpenExternal?: (url: string) => void;
   }
 }
 
@@ -163,6 +164,21 @@ export default function App() {
 
   const isAuthenticated = authQuery.data?.authenticated === true;
   const currentUser = authQuery.data?.user ?? null;
+  const officeEnabled = authQuery.data?.office_enabled === true;
+
+  const handleOpenOffice = useCallback(async () => {
+    try {
+      const res = await api.createOfficeLaunchToken();
+      const fullUrl = `${window.location.origin}${res.url}`;
+      if (window.__tiamatDesktop && typeof window.tiamatOpenExternal === 'function') {
+        window.tiamatOpenExternal(fullUrl);
+      } else {
+        window.open(fullUrl, '_blank', 'noopener');
+      }
+    } catch (err) {
+      setStreamError(err instanceof Error ? err.message : 'Failed to open TiamatWork');
+    }
+  }, []);
 
   const providersQuery = useQuery({
     queryKey: ['providers'],
@@ -931,6 +947,8 @@ export default function App() {
             activeSessionId={activeSessionId}
             activeRemoteId={activeRemoteId}
             currentUser={currentUser}
+            officeEnabled={officeEnabled}
+            onOpenOffice={handleOpenOffice}
             onOpenCreateBot={() => setCreatingBot(true)}
             onOpenBotMeta={handleOpenBotMeta}
             onOpenBotStudio={(b) => setStudioBot(b)}

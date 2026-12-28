@@ -6,7 +6,10 @@ import (
 	"context"
 	"flag"
 	"log"
+	"net/url"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -213,6 +216,17 @@ func main() {
 		w.Dispatch(func() {
 			procPostMsgW.Call(hwnd, wmClose, 0, 0)
 		})
+	})
+	_ = w.Bind("tiamatOpenExternal", func(rawURL string) {
+		u, err := url.Parse(strings.TrimSpace(rawURL))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+			return
+		}
+		h := strings.ToLower(u.Hostname())
+		if h != "127.0.0.1" && h != "localhost" && h != "::1" {
+			return
+		}
+		_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", u.String()).Start()
 	})
 
 	w.SetSize(1280, 840, webview2.HintNone)
