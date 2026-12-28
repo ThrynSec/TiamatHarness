@@ -3,6 +3,7 @@ package discord
 import (
 	"fmt"
 	"os"
+	"sort"
 	"sync"
 
 	"tiamat-harness/internal/bot"
@@ -97,6 +98,20 @@ func (m *Manager) ConnectBot(botID string) error {
 	delete(m.lastErr, botID)
 	m.adapters[botID] = adapter
 	return nil
+}
+
+// ConnectedBotIDs returns a sorted list of bot IDs currently connected to Discord.
+func (m *Manager) ConnectedBotIDs() []string {
+	m.mu.Lock()
+	out := make([]string, 0, len(m.adapters))
+	for botID, ad := range m.adapters {
+		if ad != nil {
+			out = append(out, botID)
+		}
+	}
+	m.mu.Unlock()
+	sort.Strings(out)
+	return out
 }
 
 // DisconnectBot closes an active discordgo session for botID if present.

@@ -174,7 +174,7 @@ func (r *Runner) Spawn(ctx context.Context, parentBotID, sessionID, parentTraceI
 
 	traceID := uuid.NewString()
 	start := time.Now()
-	r.emit(sessionID, traceID, req.Role, "running", "")
+	r.emit(sessionID, parentBotID, traceID, req.Role, "running", "")
 
 	reqProv := strings.TrimSpace(req.ProviderOverride)
 	reqModel := strings.TrimSpace(req.ModelOverride)
@@ -224,7 +224,7 @@ func (r *Runner) Spawn(ctx context.Context, parentBotID, sessionID, parentTraceI
 					if !matched {
 						err := fmt.Errorf("requested swarm model %q is not in the allowed swarm models checklist; choose one of: %s",
 							strings.Trim(reqProv+"/"+reqModel, "/"), strings.Join(allowedList, ", "))
-						r.emit(sessionID, traceID, req.Role, "error", err.Error())
+						r.emit(sessionID, parentBotID, traceID, req.Role, "error", err.Error())
 						return SpawnResult{}, err
 					}
 				}
@@ -234,7 +234,7 @@ func (r *Runner) Spawn(ctx context.Context, parentBotID, sessionID, parentTraceI
 
 	client, provName, modelID, err := r.providers.Resolve(reqProv, reqModel)
 	if err != nil {
-		r.emit(sessionID, traceID, req.Role, "error", err.Error())
+		r.emit(sessionID, parentBotID, traceID, req.Role, "error", err.Error())
 		return SpawnResult{}, err
 	}
 
@@ -266,7 +266,7 @@ func (r *Runner) Spawn(ctx context.Context, parentBotID, sessionID, parentTraceI
 		if totalCost > budget {
 			err := fmt.Errorf("swarm worker exceeded budget ($%.4f > $%.4f)", totalCost, budget)
 			r.recordTrace(ctx, sessionID, traceID, parentTraceID, parentBotID, modelID, totalPrompt, totalComp, totalCost, start, "error", err.Error())
-			r.emit(sessionID, traceID, req.Role, "error", err.Error())
+			r.emit(sessionID, parentBotID, traceID, req.Role, "error", err.Error())
 			return SpawnResult{}, err
 		}
 
@@ -278,7 +278,7 @@ func (r *Runner) Spawn(ctx context.Context, parentBotID, sessionID, parentTraceI
 		})
 		if err != nil {
 			r.recordTrace(ctx, sessionID, traceID, parentTraceID, parentBotID, modelID, totalPrompt, totalComp, totalCost, start, "error", err.Error())
-			r.emit(sessionID, traceID, req.Role, "error", err.Error())
+			r.emit(sessionID, parentBotID, traceID, req.Role, "error", err.Error())
 			return SpawnResult{}, err
 		}
 
@@ -287,7 +287,7 @@ func (r *Runner) Spawn(ctx context.Context, parentBotID, sessionID, parentTraceI
 		for chunk := range stream {
 			if chunk.Err != nil {
 				r.recordTrace(ctx, sessionID, traceID, parentTraceID, parentBotID, modelID, totalPrompt, totalComp, totalCost, start, "error", chunk.Err.Error())
-				r.emit(sessionID, traceID, req.Role, "error", chunk.Err.Error())
+				r.emit(sessionID, parentBotID, traceID, req.Role, "error", chunk.Err.Error())
 				return SpawnResult{}, chunk.Err
 			}
 			buf.WriteString(chunk.ContentDelta)
@@ -332,7 +332,7 @@ func (r *Runner) Spawn(ctx context.Context, parentBotID, sessionID, parentTraceI
 	}
 
 	r.recordTrace(ctx, sessionID, traceID, parentTraceID, parentBotID, modelID, totalPrompt, totalComp, totalCost, start, "ok", finalText)
-	r.emit(sessionID, traceID, req.Role, "ok", truncate(finalText, 180))
+	r.emit(sessionID, parentBotID, traceID, req.Role, "ok", truncate(finalText, 180))
 
 	return SpawnResult{
 		TraceID:          traceID,
@@ -346,15 +346,17 @@ func (r *Runner) Spawn(ctx context.Context, parentBotID, sessionID, parentTraceI
 	}, nil
 }
 
-func (r *Runner) emit(sessionID, traceID, role, status, summary string) {
+func (r *Runner) emit(sessionID, parentBotID, traceID, role, status, summary string) {
 	if r.publish == nil || sessionID == "" {
 		return
 	}
 	r.publish(sessionID, "swarm_update", map[string]any{
-		"trace_id": traceID,
-		"role":     role,
-		"status":   status,
-		"summary":  summary,
+		"trace_id":      traceID,
+		"session_id":    sessionID,
+		"parent_bot_id": parentBotID,
+		"role":          role,
+		"status":        status,
+		"summary":       summary,
 	})
 }
 

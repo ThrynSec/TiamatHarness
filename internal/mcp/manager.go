@@ -35,6 +35,7 @@ type ApprovalRequest struct {
 	BotID      string          `json:"bot_id"`
 	ToolName   string          `json:"tool_name"`
 	Args       json.RawMessage `json:"args"`
+	CreatedAt  time.Time       `json:"created_at"`
 	DecisionCh chan bool       `json:"-"`
 }
 
@@ -678,6 +679,7 @@ func (m *Manager) waitForApproval(ctx context.Context, botID, sessionID, toolNam
 		BotID:      botID,
 		ToolName:   toolName,
 		Args:       args,
+		CreatedAt:  time.Now().UTC(),
 		DecisionCh: make(chan bool, 1),
 	}
 
@@ -716,6 +718,25 @@ func (m *Manager) GetPendingApprovalSession(approvalID string) (string, bool) {
 		return "", false
 	}
 	return req.SessionID, true
+}
+
+// ListPendingApprovals returns a snapshot of all currently pending HITL approval requests, sorted by CreatedAt.
+func (m *Manager) ListPendingApprovals() []ApprovalRequest {
+	m.mu.RLock()
+	out := make([]ApprovalRequest, 0, len(m.pendingApprovals))
+	for _, req := range m.pendingApprovals {
+		cp := *req
+		cp.DecisionCh = nil
+		out = append(out, cp)
+	}
+	m.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
 }
 
 // ResolveApproval unblocks a waiting HITL approval request.

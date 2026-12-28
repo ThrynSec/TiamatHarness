@@ -20,8 +20,10 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	Host string `yaml:"host"`
-	Port int    `yaml:"port"`
+	Host               string   `yaml:"host"`
+	Port               int      `yaml:"port"`
+	CORSAllowedOrigins []string `yaml:"cors_allowed_origins,omitempty" json:"cors_allowed_origins,omitempty"`
+	OfficeDistDir      string   `yaml:"office_dist_dir,omitempty" json:"office_dist_dir,omitempty"`
 }
 
 type DefaultsConfig struct {

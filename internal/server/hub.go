@@ -15,14 +15,22 @@ type Event struct {
 
 // Hub fans out real-time session events to all active SSE subscribers.
 type Hub struct {
-	mu   sync.RWMutex
-	subs map[string]map[chan Event]struct{}
+	mu        sync.RWMutex
+	subs      map[string]map[chan Event]struct{}
+	onPublish func(sessionID string, evt Event)
 }
 
 func NewHub() *Hub {
 	return &Hub{
 		subs: make(map[string]map[chan Event]struct{}),
 	}
+}
+
+// SetOnPublish registers an optional observer invoked on every Publish call.
+func (h *Hub) SetOnPublish(fn func(sessionID string, evt Event)) {
+	h.mu.Lock()
+	h.onPublish = fn
+	h.mu.Unlock()
 }
 
 func (h *Hub) Subscribe(sessionID string) (<-chan Event, func()) {
@@ -53,6 +61,7 @@ func (h *Hub) Subscribe(sessionID string) (<-chan Event, func()) {
 func (h *Hub) Publish(sessionID string, evt Event) {
 	h.mu.RLock()
 	set := h.subs[sessionID]
+	cb := h.onPublish
 	for ch := range set {
 		select {
 		case ch <- evt:
@@ -61,6 +70,9 @@ func (h *Hub) Publish(sessionID string, evt Event) {
 		}
 	}
 	h.mu.RUnlock()
+	if cb != nil {
+		cb(sessionID, evt)
+	}
 }
 
 func writeSSEEvent(w http.ResponseWriter, flusher http.Flusher, evt Event) error {

@@ -15,7 +15,7 @@ import (
 )
 
 func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMessageRequest) {
-	ctx, finishTurn := s.startSessionTurn(ctx, sess.ID)
+	ctx, finishTurn := s.startSessionTurn(ctx, sess)
 	defer finishTurn()
 
 	if req.ExecutionMode != "" {
@@ -69,6 +69,9 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 			Type: "avatar_state",
 			Data: map[string]any{"bot_id": botID, "state": state},
 		})
+		if state == "thinking" || state == "answering" {
+			s.recordTurnPhase(sess.ID, state, "")
+		}
 	}
 	emitCancelled := func(partialContent, partialReasoning string) {
 		// D04: If regenerating and we haven't committed a new reply yet, preserve the old reply untouched.
@@ -380,6 +383,7 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 				},
 			})
 
+			s.recordTurnPhase(sess.ID, "tool", tc.Name)
 			tStart := time.Now()
 			result, toolErr := s.mcp.Execute(ctx, botID, sess.ID, tc.Name, json.RawMessage(tc.Arguments))
 			if ctx.Err() != nil || errors.Is(toolErr, context.Canceled) {

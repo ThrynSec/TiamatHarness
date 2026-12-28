@@ -8,7 +8,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
-	"net/url"
+	"os"
 	"path"
 	"strings"
 	"sync"
@@ -45,12 +45,20 @@ type Server struct {
 	activeTurnsMu    sync.Mutex
 	activeTurns      map[string]activeTurnEntry
 	turnSeq          uint64
+	office           *officeState
 	router           chi.Router
 }
 
 type activeTurnEntry struct {
-	seq    uint64
-	cancel context.CancelFunc
+	seq          uint64
+	cancel       context.CancelFunc
+	botID        string
+	teamID       string
+	kind         string
+	workspaceDir string
+	phase        string
+	currentTool  string
+	startedAt    time.Time
 }
 
 func New(cfg *config.Config, st *store.Store, prov *provider.Registry) *Server {
@@ -61,31 +69,83 @@ func New(cfg *config.Config, st *store.Store, prov *provider.Registry) *Server {
 		hub:          NewHub(),
 		loginLimiter: newLoginRateLimiter(),
 		activeTurns:  make(map[string]activeTurnEntry),
+		office:       newOfficeState(),
 	}
+	s.hub.SetOnPublish(s.handleHubEventForOffice)
 	s.router = s.buildRouter()
 	return s
 }
 
-// startSessionTurn registers a cancellable context for sessionID, cancelling any previous
-// in-flight turn on that session first.
-func (s *Server) startSessionTurn(parent context.Context, sessionID string) (context.Context, func()) {
+// startSessionTurn registers a cancellable context for sess, cancelling any previous
+// in-flight turn on that session first, and broadcasts office lifecycle events.
+func (s *Server) startSessionTurn(parent context.Context, sess store.Session) (context.Context, func()) {
 	turnCtx, cancel := context.WithCancel(parent)
+	now := time.Now().UTC()
 	s.activeTurnsMu.Lock()
-	if prev, ok := s.activeTurns[sessionID]; ok {
+	if prev, ok := s.activeTurns[sess.ID]; ok {
 		prev.cancel()
 	}
 	s.turnSeq++
 	seq := s.turnSeq
-	s.activeTurns[sessionID] = activeTurnEntry{seq: seq, cancel: cancel}
+	entry := activeTurnEntry{
+		seq:          seq,
+		cancel:       cancel,
+		botID:        sess.BotID,
+		teamID:       sess.TeamID,
+		kind:         sess.Kind,
+		workspaceDir: sess.WorkspaceDir,
+		phase:        "thinking",
+		startedAt:    now,
+	}
+	s.activeTurns[sess.ID] = entry
 	s.activeTurnsMu.Unlock()
+
+	s.publishOfficeEvent("office_turn_started", map[string]any{
+		"session_id":    sess.ID,
+		"bot_id":        sess.BotID,
+		"team_id":       sess.TeamID,
+		"kind":          sess.Kind,
+		"workspace_dir": sess.WorkspaceDir,
+		"phase":         "thinking",
+		"started_at":    now,
+	})
+	if sess.Kind == "heartbeat" {
+		s.recordHeartbeatFired(sess.ID, sess.BotID)
+	}
+	if sess.Kind == "discord" {
+		s.publishOfficeEvent("discord_activity", map[string]any{
+			"session_id": sess.ID,
+			"bot_id":     sess.BotID,
+			"status":     "started",
+			"at":         now,
+		})
+	}
 
 	cleanup := func() {
 		cancel()
+		removed := false
 		s.activeTurnsMu.Lock()
-		if cur, ok := s.activeTurns[sessionID]; ok && cur.seq == seq {
-			delete(s.activeTurns, sessionID)
+		if cur, ok := s.activeTurns[sess.ID]; ok && cur.seq == seq {
+			delete(s.activeTurns, sess.ID)
+			removed = true
 		}
 		s.activeTurnsMu.Unlock()
+		if removed {
+			s.publishOfficeEvent("office_turn_finished", map[string]any{
+				"session_id": sess.ID,
+				"bot_id":     sess.BotID,
+				"team_id":    sess.TeamID,
+				"kind":       sess.Kind,
+			})
+			if sess.Kind == "discord" {
+				s.publishOfficeEvent("discord_activity", map[string]any{
+					"session_id": sess.ID,
+					"bot_id":     sess.BotID,
+					"status":     "finished",
+					"at":         time.Now().UTC(),
+				})
+			}
+		}
 	}
 	return turnCtx, cleanup
 }
@@ -143,15 +203,19 @@ func (s *Server) SetMCP(mm *mcp.Manager) {
 			return approved, true, authErr
 		})
 		mm.SetOnApprovalRequired(func(req mcp.ApprovalRequest) {
+			payload := map[string]any{
+				"approval_id": req.ID,
+				"session_id":  req.SessionID,
+				"tool_name":   req.ToolName,
+				"args":        json.RawMessage(req.Args),
+				"bot_id":      req.BotID,
+				"created_at":  req.CreatedAt,
+			}
 			s.hub.Publish(req.SessionID, Event{
 				Type: "approval_required",
-				Data: map[string]any{
-					"approval_id": req.ID,
-					"tool_name":   req.ToolName,
-					"args":        json.RawMessage(req.Args),
-					"bot_id":      req.BotID,
-				},
+				Data: payload,
 			})
+			s.publishOfficeEvent("approval_required", payload)
 		})
 		if s.bots != nil {
 			mm.SetBotAllowlistFunc(func(botID string) []string {
@@ -349,10 +413,23 @@ func (s *Server) buildRouter() chi.Router {
 			r.Post("/sessions/{id}/regenerate", s.handleRegenerateMessage)
 			r.Get("/sessions/{id}/stream", s.handleSessionStream)
 
+			// Live Office Status & Stream (TiamatWork Integration)
+			r.Get("/office/status", s.handleOfficeStatus)
+			r.Get("/office/stream", s.handleOfficeStream)
+
 			// Remote Tiamat Servers & Unified Proxy
 			s.registerRemoteRoutes(r)
 		})
 	})
+
+	if s.cfg != nil && strings.TrimSpace(s.cfg.Server.OfficeDistDir) != "" {
+		distDir := strings.TrimSpace(s.cfg.Server.OfficeDistDir)
+		if info, err := os.Stat(distDir); err == nil && info.IsDir() {
+			officeHandler := officeStaticHandler(distDir)
+			r.Handle("/office", officeHandler)
+			r.Handle("/office/*", officeHandler)
+		}
+	}
 
 	if s.frontend != nil {
 		fileServer := http.FileServer(http.FS(s.frontend))
@@ -434,26 +511,17 @@ func maxBodyMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// sameOriginCORSMiddleware strictly allows credentialed CORS only for the exact serving origin (F-06).
-// Arbitrary localhost ports and string-prefix matches are rejected.
+// sameOriginCORSMiddleware strictly allows credentialed CORS only for the exact serving origin (F-06)
+// plus any origins explicitly configured in server.cors_allowed_origins.
 func (s *Server) sameOriginCORSMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
-		if origin != "" {
-			if u, err := url.Parse(origin); err == nil &&
-				(u.Scheme == "http" || u.Scheme == "https") &&
-				u.User == nil &&
-				(u.Path == "" || u.Path == "/") &&
-				u.RawQuery == "" &&
-				u.Fragment == "" &&
-				u.Host != "" &&
-				strings.EqualFold(u.Host, r.Host) {
-				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Set("Vary", "Origin")
-				w.Header().Set("Access-Control-Allow-Credentials", "true")
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept")
-			}
+		if origin != "" && s.isOriginAllowed(origin, r.Host) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept")
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)

@@ -187,6 +187,11 @@ func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
+	s.publishOfficeEvent("approval_resolved", map[string]any{
+		"approval_id": id,
+		"session_id":  sessID,
+		"approved":    body.Approved,
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"approval_id": id, "approved": body.Approved})
 }
 
