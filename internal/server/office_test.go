@@ -307,4 +307,7 @@ func TestConfigurableCORSAndOfficeStaticMount(t *testing.T) {
 	if recSPA.Code != http.StatusOK || !strings.Contains(recSPA.Body.String(), "TiamatWork Office") {
 		t.Fatalf("expected /office/ SPA fallback to index.html, got %d %q", recSPA.Code, recSPA.Body.String())
 	}
+	if csp := recSPA.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "'wasm-unsafe-eval'") {
+		t.Fatalf("expected /office/ CSP to allow 'wasm-unsafe-eval', got %q", csp)
+	}
 }
