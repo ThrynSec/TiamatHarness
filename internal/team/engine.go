@@ -3,6 +3,7 @@ package team
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"tiamat-harness/internal/bot"
+	"tiamat-harness/internal/mcp"
 	"tiamat-harness/internal/provider"
 	"tiamat-harness/internal/store"
 )
@@ -44,7 +46,17 @@ type Engine struct {
 	store     *store.Store
 	bots      *bot.Manager
 	providers *provider.Registry
+	mcp       *mcp.Manager
 	publish   EventPublisher
+}
+
+// TurnInput carries the full hydrated user turn (including attachments and workspace path)
+// so both Team Leaders and delegated teammates have full access to session context.
+type TurnInput struct {
+	Prompt          string
+	Parts           []provider.ContentPart
+	WorkspaceDir    string
+	AttachmentNames []string
 }
 
 func NewEngine(homeDir string, st *store.Store, bm *bot.Manager, prov *provider.Registry, publish EventPublisher) (*Engine, error) {
@@ -60,6 +72,15 @@ func NewEngine(homeDir string, st *store.Store, bm *bot.Manager, prov *provider.
 		return nil, err
 	}
 	return e, nil
+}
+
+// SetMCP attaches the shared MCP manager so Team Leaders and delegated teammates can execute
+// their authorized built-in (workspace_list, workspace_read, workspace_write, run_python, etc.)
+// and external MCP tools inside the session's workspace.
+func (e *Engine) SetMCP(mm *mcp.Manager) {
+	e.mu.Lock()
+	e.mcp = mm
+	e.mu.Unlock()
 }
 
 func (e *Engine) load() error {
@@ -156,18 +177,122 @@ func (e *Engine) Delete(id string) error {
 
 // RunTurn executes a user prompt on a TeamSession in either Leader or Leaderless mode.
 func (e *Engine) RunTurn(ctx context.Context, sess store.Session, prompt string) (string, error) {
+	return e.RunTurnWithInput(ctx, sess, TurnInput{
+		Prompt:       prompt,
+		WorkspaceDir: sess.WorkspaceDir,
+	})
+}
+
+// RunTurnWithInput executes a user turn with full attachment and workspace context propagated
+// to both the Team Leader and all delegated teammates.
+func (e *Engine) RunTurnWithInput(ctx context.Context, sess store.Session, in TurnInput) (string, error) {
 	teamCfg, ok := e.Get(sess.TeamID)
 	if !ok {
 		return "", fmt.Errorf("team %q not found", sess.TeamID)
 	}
-	if teamCfg.Mode == "leaderless" {
-		return e.runLeaderless(ctx, sess, teamCfg, prompt)
+	if in.WorkspaceDir == "" {
+		in.WorkspaceDir = sess.WorkspaceDir
 	}
-	return e.runLeader(ctx, sess, teamCfg, prompt)
+	if teamCfg.Mode == "leaderless" {
+		return e.runLeaderless(ctx, sess, teamCfg, in)
+	}
+	return e.runLeader(ctx, sess, teamCfg, in)
 }
 
-// Mode A: Hierarchical Leader with parallel delegate_task and shared Scratchpad.
-func (e *Engine) runLeader(ctx context.Context, sess store.Session, teamCfg TeamConfig, prompt string) (string, error) {
+func (e *Engine) botTools(ctx context.Context, botID string) []provider.ToolDefinition {
+	e.mu.RLock()
+	mm := e.mcp
+	e.mu.RUnlock()
+	if mm == nil {
+		return nil
+	}
+	return mm.ListToolsForContext(ctx, botID)
+}
+
+func (e *Engine) executeBotTool(ctx context.Context, sessionID, botID string, tc provider.ToolCall) string {
+	e.mu.RLock()
+	mm := e.mcp
+	e.mu.RUnlock()
+	if mm == nil {
+		return "Tool execution error: MCP manager unavailable"
+	}
+	e.emit(sessionID, "tool_start", map[string]any{
+		"call_id": tc.ID,
+		"name":    tc.Name,
+		"args":    tc.Arguments,
+	})
+	tStart := time.Now()
+	result, toolErr := mm.Execute(ctx, botID, sessionID, tc.Name, json.RawMessage(tc.Arguments))
+	status := "ok"
+	if errors.Is(toolErr, mcp.ErrApprovalDenied) {
+		status = "denied"
+		result = "Tool execution was denied by the user."
+	} else if toolErr != nil {
+		status = "error"
+		result = "Tool execution error: " + toolErr.Error()
+	}
+	payloadBytes, _ := json.Marshal(map[string]any{
+		"call_id": tc.ID,
+		"name":    tc.Name,
+		"args":    tc.Arguments,
+		"result":  result,
+	})
+	if e.store != nil {
+		_, _ = e.store.InsertTrace(ctx, store.Trace{
+			SessionID:   sessionID,
+			Kind:        "mcp_tool",
+			BotID:       botID,
+			LatencyMs:   time.Since(tStart).Milliseconds(),
+			Status:      status,
+			PayloadJSON: string(payloadBytes),
+		})
+	}
+	e.emit(sessionID, "tool_end", map[string]any{
+		"call_id": tc.ID,
+		"name":    tc.Name,
+		"args":    tc.Arguments,
+		"result":  result,
+		"status":  status,
+	})
+	return result
+}
+
+func workspaceAndAttachmentContext(in TurnInput) string {
+	var parts []string
+	if strings.TrimSpace(in.WorkspaceDir) != "" {
+		parts = append(parts, fmt.Sprintf("Active Session Workspace: %s (use workspace_list, workspace_read, and workspace_write with relative paths inside this workspace).", in.WorkspaceDir))
+	}
+	if len(in.AttachmentNames) > 0 {
+		parts = append(parts, "User attachments provided in this turn: "+strings.Join(in.AttachmentNames, ", "))
+	}
+	return strings.Join(parts, "\n")
+}
+
+// extractInlineAttachments extracts any <attached_file ...>...</attached_file> blocks from the lead prompt
+// so delegated teammates can read attached text specs directly alongside their task brief.
+func extractInlineAttachments(prompt string) string {
+	const openTag = "<attached_file "
+	const closeTag = "</attached_file>"
+	var blocks []string
+	rest := prompt
+	for {
+		start := strings.Index(rest, openTag)
+		if start < 0 {
+			break
+		}
+		rest = rest[start:]
+		end := strings.Index(rest, closeTag)
+		if end < 0 {
+			break
+		}
+		blocks = append(blocks, rest[:end+len(closeTag)])
+		rest = rest[end+len(closeTag):]
+	}
+	return strings.Join(blocks, "\n\n")
+}
+
+// Mode A: Hierarchical Leader with parallel delegate_task, shared Scratchpad, and full workspace/MCP tools.
+func (e *Engine) runLeader(ctx context.Context, sess store.Session, teamCfg TeamConfig, in TurnInput) (string, error) {
 	leaderID := teamCfg.LeaderBotID
 	var teammates []string
 	for _, id := range teamCfg.MemberBotIDs {
@@ -202,16 +327,33 @@ func (e *Engine) runLeader(ctx context.Context, sess store.Session, teamCfg Team
 		}`),
 	}
 
-	leaderSys := e.buildBotSystem(leaderID, fmt.Sprintf(
+	leaderExtra := fmt.Sprintf(
 		"You are the Leader of Team %q. Teammates available for delegation: %s. "+
 			"Use delegate_task to assign work (in parallel when possible), update_scratchpad to record shared state, and synthesize a clear final response.",
 		teamCfg.Name, strings.Join(teammates, ", "),
-	))
+	)
+	if wsCtx := workspaceAndAttachmentContext(in); wsCtx != "" {
+		leaderExtra += "\n\n" + wsCtx
+	}
 
-	msgs := []provider.Message{{Role: "user", Content: prompt}}
 	tools := []provider.ToolDefinition{delegateTool, scratchpadTool}
+	seenTools := map[string]bool{"delegate_task": true, "update_scratchpad": true}
+	for _, t := range e.botTools(ctx, leaderID) {
+		if !seenTools[t.Name] {
+			seenTools[t.Name] = true
+			tools = append(tools, t)
+		}
+	}
+	toolNames := make([]string, 0, len(tools))
+	for _, t := range tools {
+		toolNames = append(toolNames, t.Name)
+	}
+	leaderSys := e.buildBotSystem(leaderID, leaderExtra, toolNames)
 
-	const maxLeaderSteps = 6
+	initialUserMsg := provider.Message{Role: "user", Content: in.Prompt, Parts: in.Parts}
+	msgs := []provider.Message{initialUserMsg}
+
+	const maxLeaderSteps = 10
 	var finalAnswer string
 
 	for step := 0; step < maxLeaderSteps; step++ {
@@ -228,7 +370,7 @@ func (e *Engine) runLeader(ctx context.Context, sess store.Session, teamCfg Team
 			break
 		}
 
-		// Execute all delegated tasks in parallel using errgroup!
+		// Execute all delegated tasks and workspace/MCP tools in parallel using errgroup!
 		toolResults := make([]provider.Message, len(toolCalls))
 		g, gctx := errgroup.WithContext(ctx)
 
@@ -259,11 +401,12 @@ func (e *Engine) runLeader(ctx context.Context, sess store.Session, teamCfg Team
 						return nil
 					}
 					e.emit(sess.ID, "team_handoff", map[string]any{
+						"team_id":  teamCfg.ID,
 						"from_bot": leaderID,
 						"to_bot":   args.BotID,
 						"brief":    args.Brief,
 					})
-					res, err := e.runTeammateBrief(gctx, sess.ID, args.BotID, args.Brief, args.ContextKeys)
+					res, err := e.runTeammateBrief(gctx, sess.ID, args.BotID, args.Brief, args.ContextKeys, in)
 					if err != nil {
 						res = "Error: " + err.Error()
 					}
@@ -282,7 +425,8 @@ func (e *Engine) runLeader(ctx context.Context, sess store.Session, teamCfg Team
 					})
 					toolResults[idx] = provider.Message{Role: "tool", ToolCallID: call.ID, Name: call.Name, Content: fmt.Sprintf("Scratchpad key %q updated.", args.Key)}
 				default:
-					toolResults[idx] = provider.Message{Role: "tool", ToolCallID: call.ID, Name: call.Name, Content: "unknown tool"}
+					res := e.executeBotTool(gctx, sess.ID, leaderID, call)
+					toolResults[idx] = provider.Message{Role: "tool", ToolCallID: call.ID, Name: call.Name, Content: res}
 				}
 				return nil
 			})
@@ -305,7 +449,7 @@ func (e *Engine) runLeader(ctx context.Context, sess store.Session, teamCfg Team
 	return finalAnswer, nil
 }
 
-func (e *Engine) runTeammateBrief(ctx context.Context, sessionID, botID, brief string, contextKeys []string) (string, error) {
+func (e *Engine) runTeammateBrief(ctx context.Context, sessionID, botID, brief string, contextKeys []string, in TurnInput) (string, error) {
 	e.emitAvatar(sessionID, botID, "thinking")
 	defer e.emitAvatar(sessionID, botID, "idle")
 
@@ -322,30 +466,78 @@ func (e *Engine) runTeammateBrief(ctx context.Context, sessionID, botID, brief s
 		}
 	}
 
-	userPrompt := brief
+	var promptParts []string
 	if spContext.Len() > 0 {
-		userPrompt = "Shared Scratchpad:\n" + spContext.String() + "Task Brief:\n" + brief
+		promptParts = append(promptParts, "Shared Scratchpad:\n"+spContext.String())
+	}
+	if inlineAtts := extractInlineAttachments(in.Prompt); inlineAtts != "" {
+		promptParts = append(promptParts, "Lead Session Attachments:\n"+inlineAtts)
+	}
+	promptParts = append(promptParts, "Task Brief:\n"+brief)
+	userPrompt := strings.Join(promptParts, "\n\n")
+
+	tools := e.botTools(ctx, botID)
+	toolNames := make([]string, 0, len(tools))
+	for _, t := range tools {
+		toolNames = append(toolNames, t.Name)
 	}
 
-	sys := e.buildBotSystem(botID, "You are contributing to a Team task delegated by your Team Leader. Return a concise, high-signal artifact.")
-	content, _, err := e.callBotLLM(ctx, sessionID, botID, sys, []provider.Message{{Role: "user", Content: userPrompt}}, nil, false)
-	if err != nil {
-		return "", err
+	extra := "You are contributing to a Team task delegated by your Team Leader. Return a concise, high-signal artifact."
+	if wsCtx := workspaceAndAttachmentContext(in); wsCtx != "" {
+		extra += "\n\n" + wsCtx
+	}
+	sys := e.buildBotSystem(botID, extra, toolNames)
+
+	// Forward any image attachments alongside the brief text so delegates can inspect images too.
+	var msgParts []provider.ContentPart
+	for _, p := range in.Parts {
+		if p.Type == "image_url" {
+			msgParts = append(msgParts, p)
+		}
+	}
+	userMsg := provider.Message{Role: "user", Content: userPrompt}
+	if len(msgParts) > 0 {
+		userMsg.Parts = append([]provider.ContentPart{{Type: "text", Text: userPrompt}}, msgParts...)
+	}
+
+	msgs := []provider.Message{userMsg}
+	const maxDelegateSteps = 10
+	var finalContent string
+
+	for step := 0; step < maxDelegateSteps; step++ {
+		content, toolCalls, err := e.callBotLLM(ctx, sessionID, botID, sys, msgs, tools, false)
+		if err != nil {
+			return "", err
+		}
+		finalContent = content
+		msgs = append(msgs, provider.Message{Role: "assistant", Content: content, ToolCalls: toolCalls})
+		if len(toolCalls) == 0 || e.mcp == nil {
+			break
+		}
+		for _, tc := range toolCalls {
+			res := e.executeBotTool(ctx, sessionID, botID, tc)
+			msgs = append(msgs, provider.Message{
+				Role:       "tool",
+				ToolCallID: tc.ID,
+				Name:       tc.Name,
+				Content:    res,
+			})
+		}
 	}
 
 	_, _ = e.store.AppendMessage(ctx, store.Message{
 		SessionID:  sessionID,
 		Role:       "assistant",
 		AuthorName: botID,
-		Content:    content,
+		Content:    finalContent,
 	})
-	return content, nil
+	return finalContent, nil
 }
 
 var mentionRe = regexp.MustCompile(`@([a-zA-Z0-9_-]+)`)
 
-// Mode B: Decentralized Leaderless turn-based collaboration with max_turns + per-bot cooldown.
-func (e *Engine) runLeaderless(ctx context.Context, sess store.Session, teamCfg TeamConfig, prompt string) (string, error) {
+// Mode B: Decentralized Leaderless turn-based collaboration with max_turns + per-bot cooldown + workspace/MCP tools.
+func (e *Engine) runLeaderless(ctx context.Context, sess store.Session, teamCfg TeamConfig, in TurnInput) (string, error) {
 	maxTurns := teamCfg.MaxTurns
 	if maxTurns <= 0 {
 		maxTurns = 12
@@ -357,11 +549,12 @@ func (e *Engine) runLeaderless(ctx context.Context, sess store.Session, teamCfg 
 	}
 
 	var transcript []string
-	transcript = append(transcript, "User: "+prompt)
+	transcript = append(transcript, "User: "+in.Prompt)
 
 	lastSpeaker := ""
 	nextIdx := 0
 	var lastSaved store.Message
+	wsCtx := workspaceAndAttachmentContext(in)
 
 	for turn := 0; turn < maxTurns; turn++ {
 		speaker := teamCfg.MemberBotIDs[nextIdx%len(teamCfg.MemberBotIDs)]
@@ -373,6 +566,7 @@ func (e *Engine) runLeaderless(ctx context.Context, sess store.Session, teamCfg 
 
 		if lastSpeaker != "" {
 			e.emit(sess.ID, "team_handoff", map[string]any{
+				"team_id":  teamCfg.ID,
 				"from_bot": lastSpeaker,
 				"to_bot":   speaker,
 				"brief":    fmt.Sprintf("Turn %d", turn+1),
@@ -380,18 +574,57 @@ func (e *Engine) runLeaderless(ctx context.Context, sess store.Session, teamCfg 
 		}
 
 		e.emitAvatar(sess.ID, speaker, "thinking")
-		sys := e.buildBotSystem(speaker, fmt.Sprintf(
+		tools := e.botTools(ctx, speaker)
+		toolNames := make([]string, 0, len(tools))
+		for _, t := range tools {
+			toolNames = append(toolNames, t.Name)
+		}
+		extra := fmt.Sprintf(
 			"You are collaborating in decentralized Team %q with members: %s. "+
 				"Address a teammate using @bot_id to pass the turn, or include CONSENSUS_REACHED when the team has a complete final answer.",
 			teamCfg.Name, strings.Join(teamCfg.MemberBotIDs, ", "),
-		))
+		)
+		if wsCtx != "" {
+			extra += "\n\n" + wsCtx
+		}
+		sys := e.buildBotSystem(speaker, extra, toolNames)
 
-		content, _, err := e.callBotLLM(ctx, sess.ID, speaker, sys, []provider.Message{
-			{Role: "user", Content: strings.Join(transcript, "\n\n")},
-		}, nil, true)
-		if err != nil {
-			e.emitAvatar(sess.ID, speaker, "error")
-			return "", err
+		turnText := strings.Join(transcript, "\n\n")
+		turnMsg := provider.Message{Role: "user", Content: turnText}
+		if turn == 0 && len(in.Parts) > 0 {
+			var imgs []provider.ContentPart
+			for _, p := range in.Parts {
+				if p.Type == "image_url" {
+					imgs = append(imgs, p)
+				}
+			}
+			if len(imgs) > 0 {
+				turnMsg.Parts = append([]provider.ContentPart{{Type: "text", Text: turnText}}, imgs...)
+			}
+		}
+
+		turnMsgs := []provider.Message{turnMsg}
+		var content string
+		for step := 0; step < 8; step++ {
+			stepContent, toolCalls, err := e.callBotLLM(ctx, sess.ID, speaker, sys, turnMsgs, tools, true)
+			if err != nil {
+				e.emitAvatar(sess.ID, speaker, "error")
+				return "", err
+			}
+			content = stepContent
+			turnMsgs = append(turnMsgs, provider.Message{Role: "assistant", Content: stepContent, ToolCalls: toolCalls})
+			if len(toolCalls) == 0 || e.mcp == nil {
+				break
+			}
+			for _, tc := range toolCalls {
+				res := e.executeBotTool(ctx, sess.ID, speaker, tc)
+				turnMsgs = append(turnMsgs, provider.Message{
+					Role:       "tool",
+					ToolCallID: tc.ID,
+					Name:       tc.Name,
+					Content:    res,
+				})
+			}
 		}
 		e.emitAvatar(sess.ID, speaker, "idle")
 
@@ -438,11 +671,12 @@ func (e *Engine) runLeaderless(ctx context.Context, sess store.Session, teamCfg 
 	return lastSaved.Content, nil
 }
 
-func (e *Engine) buildBotSystem(botID, extra string) string {
+func (e *Engine) buildBotSystem(botID, extra string, activeTools []string) string {
 	if e.bots != nil {
 		if rt, ok := e.bots.Get(botID); ok {
 			return rt.CompileSystemPrompt(bot.PromptOptions{
 				Channel:           "team",
+				ActiveTools:       activeTools,
 				ExtraInstructions: extra,
 			})
 		}
@@ -561,7 +795,7 @@ func (e *Engine) AuthorizeToolCall(ctx context.Context, teamID, sessionID, reque
 	sys := e.buildBotSystem(leaderID,
 		"You are the Team Leader reviewing a tool execution request from a teammate. "+
 			"Respond ONLY with JSON: {\"approved\": true|false, \"reason\": \"short reason\"}. "+
-			"Approve safe, task-relevant actions and deny destructive or off-scope actions.")
+			"Approve safe, task-relevant actions and deny destructive or off-scope actions.", nil)
 	prompt := fmt.Sprintf("Teammate %q wants to execute tool %q with arguments:\n%s", requestingBotID, toolName, argsJSON)
 
 	reply, _, err := e.callBotLLM(ctx, sessionID, leaderID, sys, []provider.Message{{Role: "user", Content: prompt}}, nil, false)

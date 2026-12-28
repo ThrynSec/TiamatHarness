@@ -70,6 +70,25 @@ func (h *Harness) RegisterBuiltinTools(mm *mcp.Manager) {
 	})
 
 	mm.RegisterBuiltin(provider.ToolDefinition{
+		Name:        "workspace_list",
+		Description: "List files and subdirectories inside this session's active workspace directory (or the bot's default sandboxed workspace).",
+		Parameters: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"path": {"type": "string", "description": "Optional relative subdirectory path (default '.')"}
+			}
+		}`),
+	}, false, func(ctx context.Context, botID, sessionID string, args json.RawMessage) (string, error) {
+		var in struct {
+			Path string `json:"path"`
+		}
+		if len(args) > 0 {
+			_ = json.Unmarshal(args, &in)
+		}
+		return h.ListSessionFiles(ctx, botID, sessionID, in.Path)
+	})
+
+	mm.RegisterBuiltin(provider.ToolDefinition{
 		Name:        "workspace_read",
 		Description: "Read a file inside this session's active workspace directory (or the bot's default sandboxed workspace).",
 		Parameters: json.RawMessage(`{
@@ -680,6 +699,43 @@ func (h *Harness) ReadSessionFile(ctx context.Context, botID, sessionID, relPath
 		return nil, err
 	}
 	return os.ReadFile(p)
+}
+
+// ListSessionFiles lists files and subdirectories strictly within the session's workspace root.
+func (h *Harness) ListSessionFiles(ctx context.Context, botID, sessionID, relPath string) (string, error) {
+	relPath = strings.TrimSpace(relPath)
+	if relPath == "" {
+		relPath = "."
+	}
+	root := h.sessionWorkspaceRoot(ctx, botID, sessionID)
+	target, err := resolveUnderRoot(root, relPath)
+	if err != nil {
+		return "", err
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		return "", err
+	}
+	type item struct {
+		Name  string `json:"name"`
+		IsDir bool   `json:"is_dir"`
+		Size  int64  `json:"size,omitempty"`
+	}
+	out := make([]item, 0, len(entries))
+	for _, e := range entries {
+		if len(out) >= 200 {
+			break
+		}
+		it := item{Name: e.Name(), IsDir: e.IsDir()}
+		if !e.IsDir() {
+			if info, statErr := e.Info(); statErr == nil {
+				it.Size = info.Size()
+			}
+		}
+		out = append(out, it)
+	}
+	b, _ := json.Marshal(out)
+	return string(b), nil
 }
 
 // NormalizeSessionRelPath resolves rawPath (relative or absolute) strictly within the session's

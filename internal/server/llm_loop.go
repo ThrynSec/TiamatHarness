@@ -11,6 +11,7 @@ import (
 	"tiamat-harness/internal/mcp"
 	"tiamat-harness/internal/provider"
 	"tiamat-harness/internal/store"
+	"tiamat-harness/internal/team"
 	"time"
 )
 
@@ -42,12 +43,43 @@ func (s *Server) runLLMTurn(ctx context.Context, sess store.Session, req postMes
 	}
 	if (sess.Kind == "team" || sess.Kind == "meta_team") && sess.TeamID != "" && s.teams != nil {
 		prompt := req.Content
+		var userParts []provider.ContentPart
+		var attNames []string
+		// Hydrate the latest user message so text attachments (<attached_file>) and images
+		// are propagated to the Team Leader and all delegated teammates.
+		if history, hErr := s.store.ListMessages(ctx, sess.ID); hErr == nil {
+			for i := len(history) - 1; i >= 0; i-- {
+				if history[i].Role == "user" {
+					pm := s.buildProviderMessage(sess.ID, history[i])
+					if strings.TrimSpace(pm.Content) != "" {
+						prompt = pm.Content
+					}
+					userParts = pm.Parts
+					if history[i].AttachmentsJSON != "" {
+						var atts []Attachment
+						if json.Unmarshal([]byte(history[i].AttachmentsJSON), &atts) == nil {
+							for _, a := range atts {
+								if a.Name != "" {
+									attNames = append(attNames, a.Name)
+								}
+							}
+						}
+					}
+					break
+				}
+			}
+		}
 		if sess.Kind == "meta_team" && s.harness != nil {
 			if digest := s.harness.BuildCrossSessionDigest(ctx, sess); digest != "" {
 				prompt = prompt + "\n\n" + digest
 			}
 		}
-		if _, err := s.teams.RunTurn(ctx, sess, prompt); err != nil {
+		if _, err := s.teams.RunTurnWithInput(ctx, sess, team.TurnInput{
+			Prompt:          prompt,
+			Parts:           userParts,
+			WorkspaceDir:    sess.WorkspaceDir,
+			AttachmentNames: attNames,
+		}); err != nil {
 			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 				s.hub.Publish(sess.ID, Event{Type: "avatar_state", Data: map[string]any{"bot_id": sess.BotID, "state": "idle"}})
 				s.hub.Publish(sess.ID, Event{Type: "turn_cancelled", Data: map[string]any{"stopped": true}})

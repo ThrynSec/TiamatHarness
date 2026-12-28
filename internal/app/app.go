@@ -106,6 +106,7 @@ func Start(opts Options) (*Runtime, error) {
 		st.Close()
 		return nil, fmt.Errorf("init team engine: %w", err)
 	}
+	teamEngine.SetMCP(mcpMgr)
 	srv.SetTeams(teamEngine)
 
 	h := harness.New(st, botMgr, prov, cfg.WorkspacesDir())
